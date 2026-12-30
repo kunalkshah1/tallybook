@@ -60,13 +60,21 @@ export const CAPITAL_GAINS_SCHEMA: string[] = [
   'CREATE INDEX IF NOT EXISTS idx_cg_div_item ON cg_dividends(item_id)',
 ];
 
-export async function ensureCapitalGains(db: Db): Promise<void> {
-  await db.batch(CAPITAL_GAINS_SCHEMA.map((sql) => ({ sql })));
-  // Additive column migration for charges_mode on cg_meta
-  const cols = await db.select<{ name: string }>('PRAGMA table_info(cg_meta)').catch(() => []);
-  if (cols.length && !cols.some((c) => c.name === 'charges_mode')) {
-    await db.batch([{ sql: "ALTER TABLE cg_meta ADD COLUMN charges_mode TEXT NOT NULL DEFAULT 'expense'" }]);
-  }
+const cgEnsuring = new WeakMap<Db, Promise<void>>();
+
+export function ensureCapitalGains(db: Db): Promise<void> {
+  const prev = cgEnsuring.get(db);
+  if (prev) return prev;
+  const run = (async () => {
+    await db.batch(CAPITAL_GAINS_SCHEMA.map((sql) => ({ sql })));
+    const cols = await db.select<{ name: string }>('PRAGMA table_info(cg_meta)').catch(() => []);
+    if (cols.length && !cols.some((c) => c.name === 'charges_mode')) {
+      await db.batch([{ sql: "ALTER TABLE cg_meta ADD COLUMN charges_mode TEXT NOT NULL DEFAULT 'expense'" }]).catch(() => undefined);
+    }
+  })();
+  cgEnsuring.set(db, run);
+  run.catch(() => cgEnsuring.delete(db));
+  return run;
 }
 
 export type GainTerm = 'STCG' | 'LTCG';

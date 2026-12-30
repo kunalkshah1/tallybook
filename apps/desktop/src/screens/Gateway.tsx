@@ -16,6 +16,7 @@ import { ExportScreen, ImportScreen } from './DataTransfer.tsx';
 import { StockCategoryAlterList, StockCategoryForm, GodownForm, GodownAlterList, PickStockItem, StockGroupAlterList, StockGroupForm, StockItemForm, StockSummaryReport, UnitAlterList, UnitForm } from './Inventory.tsx';
 import { CapitalGainsRegisterReport, CorporateActionsScreen, DividendsScreen, ImportInvestmentsScreen, OpenHoldingsReport } from './CapitalGains.tsx';
 import { BankwiseFdReportScreen, ConsolidatedTaxReportScreen, FixedDepositsScreen } from './FixedDeposits.tsx';
+import { SalaryRegisterScreen } from './Salary.tsx';
 import { FeaturesScreen } from './Features.tsx';
 import { CashBankBookReport, CashFlowReport, FundsFlowReport, RatioAnalysisReport, RegisterReport, StatisticsReport } from './Reports2.tsx';
 import {
@@ -328,10 +329,6 @@ export function Gateway() {
             { label: 'Corporate Actions (Bonus / Split)', run: () => nav.push(<CorporateActionsScreen />) },
             { label: 'Dividend Register', run: () => nav.push(<DividendsScreen />) },
             { label: 'Import Broker / MF CSV', run: () => nav.push(<ImportInvestmentsScreen />) },
-            { label: 'Fixed Deposits & Tax', heading: true },
-            { label: 'Fixed Deposits Register', run: () => nav.push(<FixedDepositsScreen />) },
-            { label: 'Bank-wise FD & TDS Report', run: () => nav.push(<BankwiseFdReportScreen />) },
-            { label: 'Consolidated Tax Report (FD + MF + Eq)', run: () => nav.push(<ConsolidatedTaxReportScreen />) },
             { label: 'Manufacturing', heading: true },
             { label: 'Cost Estimation', run: () => nav.push(<CostEstimationReport />) },
             { label: 'Job Costing', run: () => nav.push(<JobCostingReport />) },
@@ -339,6 +336,15 @@ export function Gateway() {
           ]),
         ]
       : []),
+    sub('Salary, FD & Tax', [
+      { label: 'Salary', heading: true },
+      book('Salary Register (Monthly Breakup)', () => nav.push(<SalaryRegisterScreen />)),
+      { label: 'Fixed Deposits', heading: true },
+      book('Fixed Deposits Register (Add / Edit)', () => nav.push(<FixedDepositsScreen />)),
+      book('Bank-wise FD & TDS Report', () => nav.push(<BankwiseFdReportScreen />)),
+      { label: 'Tax Summary', heading: true },
+      book('Consolidated Tax Report (All Income)', () => nav.push(<ConsolidatedTaxReportScreen />)),
+    ]),
     ...(statutory.length ? [sub('Statutory Reports', statutory)] : []),
     sub('Analysis & Verification', [book('Cash Flow', go.cashFlow), book('Funds Flow', go.fundsFlow), book('Forex Gain/Loss', go.forexGainLoss), book('Ratio Analysis', go.ratio), book('Statistics', go.statistics)]),
     ...(company?.cost_centres_enabled
@@ -363,6 +369,15 @@ export function Gateway() {
     { label: 'Balance Sheet', run: go.balanceSheet, hotkey: 'B' },
     { label: 'Profit & Loss A/c', run: go.profitLoss, hotkey: 'P' },
     ...inv([{ label: 'Stock Summary', run: go.stockSummary, hotkey: 'S' }]),
+    { label: 'Salary, FD & Tax', run: () => nav.push(<SubMenu title="Salary, FD & Tax" items={[
+      { label: 'Salary', heading: true },
+      book('Salary Register (Monthly Breakup)', () => nav.push(<SalaryRegisterScreen />)),
+      { label: 'Fixed Deposits', heading: true },
+      book('Fixed Deposits Register (Add / Edit)', () => nav.push(<FixedDepositsScreen />)),
+      book('Bank-wise FD & TDS Report', () => nav.push(<BankwiseFdReportScreen />)),
+      { label: 'Tax Summary', heading: true },
+      book('Consolidated Tax Report (All Income)', () => nav.push(<ConsolidatedTaxReportScreen />)),
+    ]} />), hotkey: 'F' },
     { label: '' },
     { label: 'Display More Reports', run: () => nav.push(<SubMenu title="Display More Reports" items={more} />), hotkey: 'D' },
     { label: '' },

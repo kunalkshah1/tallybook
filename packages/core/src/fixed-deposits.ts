@@ -1,6 +1,7 @@
 import { CoreError, one, type Db } from './db.ts';
 import type { Books, VoucherRow } from './books.ts';
 import { capitalGainsRegister, dividendReport } from './capital-gains.ts';
+import { salaryTaxSummary, type SalaryTaxSummary } from './salary.ts';
 import { DEFAULT_TAX_RULES, type TaxRegime, type TaxRules, type TaxSlab } from './incometax.ts';
 
 export const FIXED_DEPOSITS_SCHEMA: string[] = [
@@ -480,6 +481,7 @@ export interface ConsolidatedTaxReport {
     net: number;
     tds_threshold: number;
   };
+  salary: SalaryTaxSummary;
   new_regime: TaxRegimeComputation;
   old_regime: TaxRegimeComputation;
   recommended_regime: TaxRegime;
@@ -563,10 +565,11 @@ export async function consolidatedTaxReport(
   const otherSlabIncome = Math.max(0, Math.round(opts.otherSlabIncome ?? 0));
   const otherDeductions = Math.max(0, Math.round(opts.otherDeductions ?? 0));
 
-  const [fd, cg, div] = await Promise.all([
+  const [fd, cg, div, salary] = await Promise.all([
     bankwiseFdReport(db, from, to, { isSenior }),
     capitalGainsRegister(db, from, to),
     dividendReport(db, from, to),
+    salaryTaxSummary(db, from, to),
   ]);
 
   // Bucket realized capital gains by Indian tax head
@@ -636,16 +639,23 @@ export async function consolidatedTaxReport(
     .filter((b) => b.issuer_kind === 'Bank' || b.issuer_kind === 'Post Office')
     .reduce((s, b) => s + b.total_fy_accrued, 0);
 
-  const grossSlabIncome = otherSlabIncome + fd.grand_fy_accrued + div.total_gross + debtStcg + otherStcg;
-  const totalTdsCredit = fd.grand_tds_deducted + div.total_tds;
+  const baseOtherSlab = otherSlabIncome + fd.grand_fy_accrued + div.total_gross + debtStcg + otherStcg;
+  const newGrossSlab = salary.new_regime.taxable_salary + baseOtherSlab;
+  const oldGrossSlab = salary.old_regime.taxable_salary + baseOtherSlab;
+  const totalTdsCredit = fd.grand_tds_deducted + div.total_tds + salary.totals.income_tax_tds;
 
-  const new_regime = computeRegime(from, 'new', age, grossSlabIncome, bankPostOfficeInterest, 0, tax_stcg_111a, tax_ltcg_112a, tax_ltcg_other, totalTdsCredit);
-  const old_regime = computeRegime(from, 'old', age, grossSlabIncome, bankPostOfficeInterest, otherDeductions, tax_stcg_111a, tax_ltcg_112a, tax_ltcg_other, totalTdsCredit);
+  // Under Old Regime, auto-include PF+other80C (capped ₹1.5L) + Employee NPS 80CCD(1B) (capped ₹50k) + manual otherDeductions
+  const oldAutoVia = salary.old_regime.pf_and_other_80c + salary.old_regime.nps_80ccd1b + otherDeductions;
+
+  const new_regime = computeRegime(from, 'new', age, newGrossSlab, bankPostOfficeInterest, 0, tax_stcg_111a, tax_ltcg_112a, tax_ltcg_other, totalTdsCredit);
+  const old_regime = computeRegime(from, 'old', age, oldGrossSlab, bankPostOfficeInterest, oldAutoVia, tax_stcg_111a, tax_ltcg_112a, tax_ltcg_other, totalTdsCredit);
   const recommended_regime: TaxRegime = new_regime.total_tax_liability <= old_regime.total_tax_liability ? 'new' : 'old';
   const tax_saved = Math.abs(new_regime.total_tax_liability - old_regime.total_tax_liability);
 
   const isNewTds = from >= '2025-04-01';
   const law_notes = [
+    `Salary: Standard Deduction ₹75,000 (New Regime) / ₹50,000 (Old Regime). Employer NPS u/s 80CCD(2) is exempt up to 14% of Basic in New Regime (10% private / 14% govt in Old) when paid over & above cash salary.`,
+    `Old Regime Salary Exemptions: HRA u/s 10(13A), Pluxee/Sodexo Meal Card (up to ₹2,200/month under Rule 3(7)(iii)), Profession Tax (u/s 16(iii), max ₹2,500/yr), EPF + 80C (max ₹1,50,000), Employee NPS u/s 80CCD(1B) (max ₹50,000).`,
     `FD Interest: Taxed annually on accrual basis under Income from Other Sources at slab rate (even for cumulative FDs).`,
     `FD TDS (${from >= '2026-04-01' ? 'Sec. 393 IT Act 2025 / 194A' : 'Sec. 194A'}): Bank/Post Office threshold ${isNewTds ? '₹50,000 (non-senior) / ₹1,00,000 (senior)' : '₹40,000 (non-senior) / ₹50,000 (senior)'} per bank/FY; Corporate/NBFC ${isNewTds ? '₹10,000' : '₹5,000'}. Rate 10% (with PAN) / 20% (no PAN) on full interest once crossed.`,
     `Sec. 80TTB (Old Regime only, age ≥ 60): Up to ₹50,000 deduction on bank/post-office deposit interest. Not available under New Regime.`,
@@ -684,6 +694,7 @@ export async function consolidatedTaxReport(
       net: div.total_net,
       tds_threshold: isNewTds ? 10000_00 : 5000_00,
     },
+    salary,
     new_regime,
     old_regime,
     recommended_regime,

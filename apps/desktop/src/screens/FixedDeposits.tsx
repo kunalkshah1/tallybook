@@ -381,7 +381,7 @@ function RegimeCol({ c, rec }: { c: TaxRegimeComputation; rec: boolean }) {
           {c.surcharge > 0 && row('Surcharge', c.surcharge)}
           {row('Health & Education Cess (4%)', c.cess_4pct)}
           {row('Total Tax Liability', c.total_tax_liability, true)}
-          {row('Less: TDS Credit (FD + Dividend)', -c.total_tds_credit)}
+          {row('Less: TDS Credit (Salary + FD + Dividend)', -c.total_tds_credit)}
           <tr className="border-y-[3px] border-double border-tb-ink font-bold">
             <td className="px-2 py-1">{c.net_tax_payable >= 0 ? 'Net Tax Payable' : 'Net Refund Due'}</td>
             <td className="px-2 py-1 text-right tabular-nums">{fmtAmount(Math.abs(c.net_tax_payable), false)}</td>
@@ -412,26 +412,35 @@ export function ConsolidatedTaxReportScreen() {
   const fmt = (n: number) => (n < 0 ? `(${fmtAmount(-n, false)})` : fmtAmount(n, false));
 
   return (
-    <Frame title="Consolidated Tax Report — Fixed Deposits, Equity, Mutual Funds & Dividends" subtitle={`${fmtDate(period.from)} to ${fmtDate(period.to)} · IT Act ${data.new_regime.act}`}>
+    <Frame title="Consolidated Tax Report — Salary, Fixed Deposits, Equity, Mutual Funds & Dividends" subtitle={`${fmtDate(period.from)} to ${fmtDate(period.to)} · IT Act ${data.new_regime.act}`}>
       <div className="mb-3 flex flex-wrap items-center gap-4 border border-tb-line bg-tb-paper px-3 py-2 text-xs">
         <label className="flex items-center gap-1">Age: <input className="tb-input w-14 text-right" value={ageText} onChange={(e) => setAgeText(e.target.value)} /></label>
-        <label className="flex items-center gap-1">Other Slab Income (Salary/Business ₹): <input className="tb-input w-32 text-right" placeholder="0.00" value={otherIncText} onChange={(e) => setOtherIncText(e.target.value)} /></label>
-        <label className="flex items-center gap-1">Old Regime Deductions (80C/NPS ₹): <input className="tb-input w-32 text-right" placeholder="0.00" value={otherDedText} onChange={(e) => setOtherDedText(e.target.value)} /></label>
+        <label className="flex items-center gap-1">Extra Non-Salary Income ₹: <input className="tb-input w-32 text-right" placeholder="0.00" value={otherIncText} onChange={(e) => setOtherIncText(e.target.value)} /></label>
+        <label className="flex items-center gap-1">Extra Old Regime Ded. ₹: <input className="tb-input w-32 text-right" placeholder="0.00" value={otherDedText} onChange={(e) => setOtherDedText(e.target.value)} /></label>
         <span className="ml-auto font-bold text-green-800">
           Recommended: {data.recommended_regime === 'new' ? 'New Regime' : 'Old Regime'}{data.tax_saved > 0 ? ` (saves ₹${fmtAmount(data.tax_saved, false)})` : ''}
         </span>
       </div>
 
-      <div className="mb-3 grid grid-cols-3 gap-3 text-xs">
+      <div className="mb-3 grid grid-cols-4 gap-3 text-xs">
         <div className="border border-tb-line bg-white p-2">
-          <div className="mb-1 border-b border-tb-ink font-bold">A. Fixed Deposit Interest (Slab Rate)</div>
+          <div className="mb-1 border-b border-tb-ink font-bold">A. Salary, NPS &amp; Pluxee ({data.salary.months_count}m)</div>
+          <div className="flex justify-between"><span>Gross Earnings</span><b className="tabular-nums">₹{fmtAmount(data.salary.totals.total_earning, false)}</b></div>
+          <div className="flex justify-between"><span>Taxable (New / Old)</span><span className="tabular-nums">₹{fmtAmount(data.salary.new_regime.taxable_salary, false)} / ₹{fmtAmount(data.salary.old_regime.taxable_salary, false)}</span></div>
+          <div className="flex justify-between"><span>EPF / 80C (Old)</span><span className="tabular-nums">₹{fmtAmount(data.salary.old_regime.pf_and_other_80c, false)}</span></div>
+          <div className="flex justify-between"><span>NPS Emp (1B) / Er (2)</span><span className="tabular-nums">₹{fmtAmount(data.salary.old_regime.nps_80ccd1b, false)} / ₹{fmtAmount(data.salary.new_regime.employer_nps_80ccd2, false)}</span></div>
+          <div className="flex justify-between"><span>Pluxee Exempt (Old)</span><span className="tabular-nums">₹{fmtAmount(data.salary.old_regime.meal_exempt, false)}</span></div>
+          <div className="flex justify-between"><span>Salary TDS (u/s 192)</span><span className="tabular-nums">₹{fmtAmount(data.salary.totals.income_tax_tds, false)}</span></div>
+        </div>
+        <div className="border border-tb-line bg-white p-2">
+          <div className="mb-1 border-b border-tb-ink font-bold">B. Fixed Deposit Interest (Slab)</div>
           <div className="flex justify-between"><span>Active Principal</span><span className="tabular-nums">₹{fmtAmount(data.fd.grand_principal, false)}</span></div>
           <div className="flex justify-between"><span>FY Accrued Taxable Int.</span><b className="tabular-nums">₹{fmtAmount(data.fd.grand_fy_accrued, false)}</b></div>
           <div className="flex justify-between"><span>Est. Bank TDS (Sec. 194A)</span><span className="tabular-nums">₹{fmtAmount(data.fd.grand_estimated_tds, false)}</span></div>
           <div className="flex justify-between"><span>Actual TDS Entered</span><span className="tabular-nums">₹{fmtAmount(data.fd.grand_tds_deducted, false)}</span></div>
         </div>
         <div className="border border-tb-line bg-white p-2">
-          <div className="mb-1 border-b border-tb-ink font-bold">B. Equity &amp; Mutual Fund Capital Gains</div>
+          <div className="mb-1 border-b border-tb-ink font-bold">C. Equity &amp; MF Capital Gains</div>
           <div className="flex justify-between"><span>Equity STCG (111A @ 20%)</span><b className="tabular-nums">₹{fmt(cg.equity_stcg_111a)}</b></div>
           <div className="flex justify-between"><span>Equity LTCG (112A @ 12.5%)</span><b className="tabular-nums">₹{fmt(cg.equity_ltcg_112a)}</b></div>
           <div className="flex justify-between text-tb-muted"><span>↳ Exempt (up to ₹1.25L)</span><span className="tabular-nums">₹{fmtAmount(cg.equity_ltcg_112a_exempt, false)}</span></div>
@@ -444,7 +453,7 @@ export function ConsolidatedTaxReportScreen() {
           )}
         </div>
         <div className="border border-tb-line bg-white p-2">
-          <div className="mb-1 border-b border-tb-ink font-bold">C. Dividend Income (Slab Rate)</div>
+          <div className="mb-1 border-b border-tb-ink font-bold">D. Dividend Income (Slab Rate)</div>
           <div className="flex justify-between"><span>Gross Dividends</span><b className="tabular-nums">₹{fmtAmount(data.dividends.gross, false)}</b></div>
           <div className="flex justify-between"><span>TDS Deducted (194/194K)</span><span className="tabular-nums">₹{fmtAmount(data.dividends.tds, false)}</span></div>
           <div className="flex justify-between"><span>Net Received</span><span className="tabular-nums">₹{fmtAmount(data.dividends.net, false)}</span></div>
