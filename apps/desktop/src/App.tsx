@@ -10,6 +10,8 @@ import { SelectList, type ListItem } from './screens/SelectList.tsx';
 import { FeaturesScreen, CompanyAlter } from './screens/Features.tsx';
 import { HelpScreen, useUpdateCheck } from './screens/Help.tsx';
 import { LedgerReport } from './screens/Reports.tsx';
+import { StockSummaryReport } from './screens/Inventory.tsx';
+import { CapitalGainsRegisterReport, CorporateActionsScreen, DividendsScreen, ImportInvestmentsScreen, OpenHoldingsReport } from './screens/CapitalGains.tsx';
 import { VoucherScreen } from './screens/Voucher.tsx';
 import { canCurrent, ensureJobWork, ensureMfg, ensureStockVoucherTypes, fmtDate, GROUP_READ_ONLY } from '@tallybook/core';
 import { saveTextFile } from './files.ts';
@@ -39,6 +41,16 @@ function GoTo() {
     { item: { id: 'pl', label: 'Profit & Loss A/c', sub: 'Common Reports' }, run: go.profitLoss },
     { item: { id: 'tb', label: 'Trial Balance', sub: 'Common Reports' }, run: go.trialBalance },
     { item: { id: 'db', label: 'Day Book', sub: 'Common Reports' }, run: go.dayBook },
+    ...(company?.inventory_enabled
+      ? [
+          { item: { id: 'ss', label: 'Stock Summary', sub: 'Inventory Reports' }, run: () => go.nav.push(<StockSummaryReport />) },
+          { item: { id: 'hl', label: 'Holdings / FIFO Lots', sub: 'Investments / Capital Gains' }, run: () => go.nav.push(<OpenHoldingsReport />) },
+          { item: { id: 'cg', label: 'Capital Gains Register', sub: 'Investments / Capital Gains' }, run: () => go.nav.push(<CapitalGainsRegisterReport />) },
+          { item: { id: 'ca', label: 'Corporate Actions (Bonus / Split)', sub: 'Investments / Capital Gains' }, run: () => go.nav.push(<CorporateActionsScreen />) },
+          { item: { id: 'dv', label: 'Dividend Register', sub: 'Investments / Capital Gains' }, run: () => go.nav.push(<DividendsScreen />) },
+          { item: { id: 'ci', label: 'Import Broker / MF CSV', sub: 'Investments / Capital Gains' }, run: () => go.nav.push(<ImportInvestmentsScreen />) },
+        ]
+      : []),
     { item: { id: 'rc', label: 'Bills Receivable', sub: 'Common Reports' }, run: go.receivables },
     { item: { id: 'py', label: 'Bills Payable', sub: 'Common Reports' }, run: go.payables },
     { item: { id: 'g1', label: 'GSTR-1', sub: 'GST Reports' }, run: go.gstr1 },

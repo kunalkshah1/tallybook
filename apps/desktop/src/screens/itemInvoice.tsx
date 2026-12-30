@@ -8,13 +8,20 @@ import {
   gstSplit,
   hasDefaultAllocations,
   invoiceAdditional,
+  isInvestmentItem,
   lineAmount,
+  loadCapitalGainMeta,
+  matchSaleFifo,
   parseAmount,
   parseQty,
   getItemPrice,
   pendingDocs,
+  planCapitalGainSale,
+  planInvestmentPurchase,
   planItemInvoice,
   posPayments,
+  QTY_SCALE,
+  saveCapitalGainMatches,
   savePosPayments,
   setVoucherClassUse,
   settlePos,
@@ -23,6 +30,7 @@ import {
   stateName,
   stockItems as loadItems,
   taxLedgerName,
+  units as loadUnits,
   POS_MODES,
   POS_MODE_GROUPS,
   POS_MODE_LABELS,
@@ -34,11 +42,12 @@ import {
   type PosMode,
   type PosPayment,
   type StockItem,
+  type Unit,
 } from '@tallybook/core';
 import { PickerInput, type Opt } from '../ui/PickerInput.tsx';
 import { BatchAllocationDialog } from './Batches.tsx';
 import { useStore } from '../store.tsx';
-import { OUTPUT_SUPPLY, INPUT_SUPPLY, PARTY_ROOTS, isUnder } from '../lib.ts';
+import { GST_RATES_BP, OUTPUT_SUPPLY, INPUT_SUPPLY, PARTY_ROOTS, isUnder, rateLabel } from '../lib.ts';
 import type { BodyHandle, BodyProps } from './voucherParts.tsx';
 
 interface Line {
@@ -48,6 +57,10 @@ interface Line {
   godownText: string;
   qty: string;
   rate: string;
+  discText?: string;
+  amountText?: string;
+  manualAmount?: boolean;
+  rateBp?: number;
   against?: number;
   tracked?: boolean;
   disc?: number;
@@ -91,12 +104,37 @@ export const ItemInvoiceBody = forwardRef<BodyHandle, BodyProps>(function ItemIn
 
   const [items, setItems] = useState<StockItem[]>([]);
   const [houses, setHouses] = useState<Godown[]>([]);
+  const [unitList, setUnitList] = useState<Unit[]>([]);
   useEffect(() => {
-    void Promise.all([loadItems(books.db), loadGodowns(books.db)]).then(([i, g]) => {
+    void Promise.all([loadItems(books.db), loadGodowns(books.db), loadUnits(books.db)]).then(([i, g, u]) => {
       setItems(i);
       setHouses(g);
+      setUnitList(u);
     });
   }, [books, version]);
+  const unitById = useMemo(() => new Map(unitList.map((u) => [u.id, u])), [unitList]);
+  const gstOn = !!company?.gst_enabled;
+  const parseDiscBp = (s?: string): number => {
+    const n = Number((s ?? '').replace(/,/g, '').trim());
+    if (!Number.isFinite(n) || n <= 0) return 0;
+    return Math.min(10000, Math.round(n * 100));
+  };
+  const effectiveLineAmount = (l: Line): number => {
+    if (l.manualAmount && l.amountText) {
+      const a = parseAmount(l.amountText);
+      if (a !== null && a > 0) return a;
+    }
+    const q = parseQty(l.qty);
+    const r = parseAmount(l.rate);
+    if (!q || r === null) return 0;
+    return lineAmount(q, r, l.disc ?? 0);
+  };
+  const effectiveRateBp = (l: Line): number => {
+    if (!gstOn || !l.item) return 0;
+    if (l.rateBp !== undefined) return l.rateBp;
+    if (/exempt|nil|non-gst/i.test(l.item.taxability || '')) return 0;
+    return l.item.rate_bp;
+  };
 
   const partyLedgers = useMemo(() => ledgers.filter((l) => isUnder(groups, l, PARTY_ROOTS) || l.name === 'Cash'), [ledgers, groups]);
   const supplyLedgers = useMemo(() => ledgers.filter((l) => isUnder(groups, l, output ? OUTPUT_SUPPLY : INPUT_SUPPLY)), [ledgers, groups, output]);
@@ -122,7 +160,16 @@ export const ItemInvoiceBody = forwardRef<BodyHandle, BodyProps>(function ItemIn
   const [userVals, setUserVals] = useState<Record<number, string>>({});
   const [multi, setMulti] = useState(false);
   const [pays, setPays] = useState<Record<PosMode, Pay>>(blankPays);
+  const [chargesText, setChargesText] = useState('');
+  const [chargesMode, setChargesMode] = useState<'capitalize' | 'expense'>('capitalize');
+  const [chargesLedger, setChargesLedger] = useState<Ledger | null>(null);
+  const [chargesLedgerText, setChargesLedgerText] = useState('');
+  const [cgPreview, setCgPreview] = useState<{ cost: number; stcg: number; ltcg: number; error: string } | null>(null);
   const outward = kind === 'Sales' || kind === 'Debit Note';
+  const chargeOpts: Opt[] = useMemo(() => ledgers.filter((l) => isUnder(groups, l, ['Indirect Expenses', 'Direct Expenses'])).map((l) => ({ id: l.id, label: l.name })), [ledgers, groups]);
+  const hasInvSale = kind === 'Sales' && lines.some((l) => l.item && isInvestmentItem(l.item));
+  const hasInvBuy = kind === 'Purchase' && lines.some((l) => l.item && isInvestmentItem(l.item));
+  const hasGoodsLine = lines.some((l) => l.item && !isInvestmentItem(l.item));
   const needsBatch = (l: Line) => !!company?.batches_enabled && !!l.item?.maintain_batches && !l.tracked;
   const box = useRef<HTMLDivElement>(null);
   const dirty = useRef(false);
@@ -135,7 +182,24 @@ export const ItemInvoiceBody = forwardRef<BodyHandle, BodyProps>(function ItemIn
       initial.items.map((it) => {
         const item = items.find((x) => x.id === it.item_id) ?? null;
         const g = houses.find((x) => x.id === it.godown_id) ?? houses[0] ?? null;
-        return { item, text: item?.name ?? '', godown: g, godownText: g?.name ?? '', qty: fmtQty(Math.abs(it.qty), 0), rate: fmtAmount(it.rate), tracked: !!it.tracked, batches: it.batches };
+        const discBp = it.discount_bp ?? 0;
+        const computed = lineAmount(Math.abs(it.qty), it.rate, discBp);
+        const exactAmt = it.amount !== undefined && it.amount > 0 ? it.amount : computed;
+        const manualAmount = exactAmt !== computed;
+        return {
+          item,
+          text: item?.name ?? '',
+          godown: g,
+          godownText: g?.name ?? '',
+          qty: fmtQty(Math.abs(it.qty), 0),
+          rate: fmtAmount(it.rate),
+          disc: discBp,
+          discText: discBp ? String(discBp / 100) : '',
+          amountText: exactAmt ? fmtAmount(exactAmt, false) : '',
+          manualAmount,
+          tracked: !!it.tracked,
+          batches: it.batches,
+        };
       })
     );
   }, [initial, items, houses]);
@@ -150,6 +214,18 @@ export const ItemInvoiceBody = forwardRef<BodyHandle, BodyProps>(function ItemIn
     }
     setUserVals(vals);
   }, [cls, initial]);
+
+  useEffect(() => {
+    if (!props.voucherId || (kind !== 'Sales' && kind !== 'Purchase')) return;
+    void loadCapitalGainMeta(books.db, props.voucherId).then((m) => {
+      if (!m || !m.charges) return;
+      setChargesText(fmtAmount(m.charges, false));
+      if (m.charges_mode === 'capitalize' || m.charges_mode === 'expense') setChargesMode(m.charges_mode);
+      const cl = m.charges_ledger_id ? ledgers.find((x) => x.id === m.charges_ledger_id) ?? null : null;
+      setChargesLedger(cl);
+      setChargesLedgerText(cl?.name ?? '');
+    }).catch(() => undefined);
+  }, [books, props.voucherId, kind, ledgers]);
 
   useEffect(() => {
     if (!pos || !props.voucherId) return;
@@ -204,27 +280,61 @@ export const ItemInvoiceBody = forwardRef<BodyHandle, BodyProps>(function ItemIn
     let qty = 0;
     for (const l of lines) {
       const q = parseQty(l.qty);
-      const r = parseAmount(l.rate);
-      if (!l.item || !q || r === null) continue;
-      const t = lineAmount(q, r, l.disc ?? 0);
+      if (!l.item || !q) continue;
+      const t = effectiveLineAmount(l);
+      if (!t) continue;
       taxable += t;
       qty += q;
-      const s = gstSplit(t, l.item.rate_bp, intra);
-      const add = (head: 'Central Tax' | 'State Tax' | 'Integrated Tax', amt: number, bp: number) => {
-        if (!amt) return;
-        const n = taxLedgerName(output ? 'Output' : 'Input', head, bp);
-        byName.set(n, (byName.get(n) ?? 0) + amt);
-      };
-      add('Central Tax', s.cgst, l.item.rate_bp / 2);
-      add('State Tax', s.sgst, l.item.rate_bp / 2);
-      add('Integrated Tax', s.igst, l.item.rate_bp);
+      const bp = hasInvSale ? 0 : effectiveRateBp(l);
+      if (bp > 0) {
+        const s = gstSplit(t, bp, intra);
+        const add = (head: 'Central Tax' | 'State Tax' | 'Integrated Tax', amt: number, rate: number) => {
+          if (!amt) return;
+          const n = taxLedgerName(output ? 'Output' : 'Input', head, rate);
+          byName.set(n, (byName.get(n) ?? 0) + amt);
+        };
+        add('Central Tax', s.cgst, bp / 2);
+        add('State Tax', s.sgst, bp / 2);
+        add('Integrated Tax', s.igst, bp);
+      }
     }
     const tax = [...byName.values()].reduce((a, b) => a + b, 0);
     const extra = cls ? invoiceAdditional(cls, kind, { sales: taxable, tax, qty, user: userNums }) : [];
     const shown = extra.filter((a) => !(a.remove_if_zero && a.amount === 0 && !a.editable));
     const total = taxable + tax + extra.reduce((a, b) => a + b.amount, 0);
     return { taxable, qty, total, taxes: [...byName], extra: shown };
-  }, [lines, intra, output, cls, kind, userNums]);
+  }, [lines, intra, output, cls, kind, userNums, gstOn, hasInvSale]);
+
+  useEffect(() => {
+    if (!hasInvSale) {
+      setCgPreview(null);
+      return;
+    }
+    let cancelled = false;
+    void (async () => {
+      let cost = 0;
+      let stcg = 0;
+      let ltcg = 0;
+      try {
+        for (const l of lines) {
+          if (!l.item || !isInvestmentItem(l.item)) continue;
+          const q = parseQty(l.qty);
+          const amt = effectiveLineAmount(l);
+          if (!q || !amt) continue;
+          const res = await matchSaleFifo(books.db, l.item.id, q, amt, props.date, { excludeVoucherId: props.voucherId });
+          cost += res.total_cost_basis;
+          stcg += res.stcg;
+          ltcg += res.ltcg;
+        }
+        if (!cancelled) setCgPreview({ cost, stcg, ltcg, error: '' });
+      } catch (e) {
+        if (!cancelled) setCgPreview({ cost: 0, stcg: 0, ltcg: 0, error: (e as Error).message });
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [hasInvSale, lines, props.date, props.voucherId, books]);
 
   const classLedger = (m: PosMode) => {
     const id = cls?.[CLASS_LEDGER[m]];
@@ -275,14 +385,112 @@ export const ItemInvoiceBody = forwardRef<BodyHandle, BodyProps>(function ItemIn
           toast('Select the party', 'err');
           return null;
         }
-        const ledgerId = supplyLedgerId();
-        if (!ledgerId) {
-          toast(`Select the ${output ? 'sales' : 'purchase'} ledger`, 'err');
-          return null;
-        }
         const rows = linesRef.current.filter((l) => l.item && parseQty(l.qty));
         if (!rows.length) {
           toast('Add at least one item', 'err');
+          return null;
+        }
+        const invRows = rows.filter((l) => isInvestmentItem(l.item!));
+        const goodsRows = rows.filter((l) => !isInvestmentItem(l.item!));
+        if (kind === 'Sales' && invRows.length > 0 && goodsRows.length > 0) {
+          toast('Record investment sales (Shares/MF) and goods sales in separate vouchers', 'err');
+          return null;
+        }
+        const ledgerId = supplyLedgerId();
+        if (kind === 'Sales' && invRows.length > 0) {
+          try {
+            const chargeAmt = parseAmount(chargesText) ?? 0;
+            const plan = await planCapitalGainSale(books, {
+              party_id: party.id,
+              date: props.date,
+              lines: rows.map((l) => {
+                const q = parseQty(l.qty)!;
+                const r = parseAmount(l.rate) ?? 0;
+                const amt = l.manualAmount && l.amountText ? (parseAmount(l.amountText) ?? undefined) : undefined;
+                return {
+                  item_id: l.item!.id,
+                  godown_id: l.godown?.id ?? 1,
+                  inv_ledger_id: l.item!.inv_ledger_id || ledgerId || 0,
+                  qty: q,
+                  rate: r,
+                  amount: amt,
+                  discount_bp: l.disc ?? 0,
+                };
+              }),
+              charges: chargeAmt,
+              charges_ledger_id: chargeAmt > 0 ? (chargesLedger?.id ?? null) : null,
+              exclude_voucher_id: props.voucherId,
+            });
+            const after = async (voucherId: number) => {
+              const fresh = await books.voucher(voucherId);
+              if (fresh) {
+                await saveCapitalGainMatches(books.db, fresh, plan.matchesByIndex, {
+                  charges: plan.charges,
+                  charges_ledger_id: chargeAmt > 0 ? (chargesLedger?.id ?? null) : null,
+                  cost_basis_total: plan.cost_basis_total,
+                  proceeds_total: plan.gross_proceeds,
+                  gain_loss_total: plan.gain_loss_total,
+                  stcg_total: plan.stcg_total,
+                  ltcg_total: plan.ltcg_total,
+                });
+              }
+            };
+            return { entries: plan.entries, party_id: party.id, place_of_supply: '', stock: plan.stock, after };
+          } catch (e) {
+            toast((e as Error).message, 'err');
+            return null;
+          }
+        }
+        if (kind === 'Purchase' && invRows.length > 0 && goodsRows.length > 0) {
+          toast('Record investment purchases (Shares/MF) and goods purchases in separate vouchers', 'err');
+          return null;
+        }
+        if (kind === 'Purchase' && invRows.length > 0 && (parseAmount(chargesText) ?? 0) > 0) {
+          try {
+            const chargeAmt = parseAmount(chargesText) ?? 0;
+            const plan = await planInvestmentPurchase(books, {
+              party_id: party.id,
+              lines: rows.map((l) => {
+                const q = parseQty(l.qty)!;
+                const r = parseAmount(l.rate) ?? 0;
+                const amt = l.manualAmount && l.amountText ? (parseAmount(l.amountText) ?? undefined) : undefined;
+                return {
+                  item_id: l.item!.id,
+                  godown_id: l.godown?.id ?? 1,
+                  inv_ledger_id: l.item!.inv_ledger_id || ledgerId || 0,
+                  qty: q,
+                  rate: r,
+                  amount: amt,
+                  discount_bp: l.disc ?? 0,
+                };
+              }),
+              charges: chargeAmt,
+              charges_mode: chargesMode,
+              charges_ledger_id: chargesMode === 'expense' ? (chargesLedger?.id ?? null) : null,
+            });
+            const after = async (voucherId: number) => {
+              const fresh = await books.voucher(voucherId);
+              if (fresh) {
+                await saveCapitalGainMatches(books.db, fresh, [], {
+                  charges: plan.charges,
+                  charges_mode: plan.charges_mode,
+                  charges_ledger_id: plan.charges_mode === 'expense' ? (chargesLedger?.id ?? null) : null,
+                  cost_basis_total: plan.charges_mode === 'capitalize' ? plan.total_payable : plan.gross_cost,
+                  proceeds_total: 0,
+                  gain_loss_total: 0,
+                  stcg_total: 0,
+                  ltcg_total: 0,
+                });
+              }
+            };
+            return { entries: plan.entries, party_id: party.id, place_of_supply: '', stock: plan.stock, after };
+          } catch (e) {
+            toast((e as Error).message, 'err');
+            return null;
+          }
+        }
+        if (!ledgerId) {
+          toast(`Select the ${output ? 'sales' : 'purchase'} ledger`, 'err');
           return null;
         }
         try {
@@ -290,8 +498,21 @@ export const ItemInvoiceBody = forwardRef<BodyHandle, BodyProps>(function ItemIn
             books,
             kind,
             party.id,
-            rows.map((l) => ({ item_id: l.item!.id, godown_id: l.godown?.id ?? 1, ledger_id: ledgerId, qty: parseQty(l.qty)!, rate: parseAmount(l.rate) ?? 0, discount_bp: l.disc ?? 0, tracked: !!l.tracked })),
-            { placeOfSupply: posCode }
+            rows.map((l) => {
+              const amt = l.manualAmount && l.amountText ? (parseAmount(l.amountText) ?? undefined) : undefined;
+              return {
+                item_id: l.item!.id,
+                godown_id: l.godown?.id ?? 1,
+                ledger_id: (kind === 'Purchase' && l.item!.inv_ledger_id) || ledgerId,
+                qty: parseQty(l.qty)!,
+                rate: parseAmount(l.rate) ?? 0,
+                amount: amt,
+                discount_bp: l.disc ?? 0,
+                rate_bp: gstOn ? effectiveRateBp(l) : 0,
+                tracked: !!l.tracked,
+              };
+            }),
+            { placeOfSupply: gstOn ? posCode : '' }
           );
           let entries = plan.entries;
           if (cls) entries = applyInvoiceClass(cls, kind, entries, rows.length, { qty: rows.reduce((s, l) => s + (parseQty(l.qty) ?? 0), 0), user: userNums }).entries;
@@ -339,6 +560,10 @@ export const ItemInvoiceBody = forwardRef<BodyHandle, BodyProps>(function ItemIn
         setUserVals({});
         setPays(blankPays());
         setMulti(false);
+        setChargesText('');
+        setChargesLedger(null);
+        setChargesLedgerText('');
+        setCgPreview(null);
         focus('party');
       },
       focusFirst: () => focus('party'),
@@ -356,7 +581,7 @@ export const ItemInvoiceBody = forwardRef<BodyHandle, BodyProps>(function ItemIn
         touch();
       },
     }),
-    [books, company, focus, houses, kind, output, party, posCode, sl, toast, cls, userNums, pos, posClass, modes, pays, cashLedger]
+    [books, company, focus, houses, kind, output, party, posCode, sl, toast, cls, userNums, pos, posClass, modes, pays, cashLedger, gstOn, chargesText, chargesMode, chargesLedger, props.date, props.voucherId]
   );
 
   useEffect(() => {
@@ -365,12 +590,42 @@ export const ItemInvoiceBody = forwardRef<BodyHandle, BodyProps>(function ItemIn
 
   const pickItem = (i: number, it: StockItem) => {
     const l = linesRef.current[i];
-    update(i, { item: it, text: it.name, rate: l.rate || (it.standard_price ? fmtAmount(it.standard_price, false) : ''), qty: l.qty || (pos ? '1' : '') });
+    const defRate = output ? it.standard_price : (it.standard_cost || it.standard_price);
+    const rateStr = l.rate || (defRate ? fmtAmount(defRate, false) : '');
+    const qtyStr = l.qty || (pos ? '1' : '');
+    const q = parseQty(qtyStr);
+    const r = parseAmount(rateStr);
+    const amt = q && r !== null ? lineAmount(q, r, l.disc ?? 0) : 0;
+    const invLedger = it.inv_ledger_id ? ledgers.find((x) => x.id === it.inv_ledger_id) : undefined;
+    if (!sl && invLedger) {
+      setSl(invLedger);
+      setSlText(invLedger.name);
+    }
+    update(i, {
+      item: it,
+      text: it.name,
+      rate: rateStr,
+      qty: qtyStr,
+      amountText: amt ? fmtAmount(amt, false) : '',
+      manualAmount: false,
+      rateBp: gstOn ? (/exempt|nil|non-gst/i.test(it.taxability || '') ? 0 : it.rate_bp) : 0,
+    });
     focus(multiHouse ? `i${i}-g` : `i${i}-1`);
   };
 
   const label = 'w-44';
-  const cols = multiHouse ? 'grid-cols-[1fr_170px_110px_120px_150px]' : 'grid-cols-[1fr_110px_120px_150px]';
+  const showGstCol = gstOn && !hasInvSale;
+  const gridCols = {
+    gridTemplateColumns: [
+      '1fr',
+      ...(multiHouse ? ['145px'] : []),
+      '135px',
+      '120px',
+      '72px',
+      ...(showGstCol ? ['72px'] : []),
+      '145px',
+    ].join(' '),
+  };
   const head = 'border-y border-tb-line py-px font-bold';
 
   const cellKeys = (cell: string, value: string) => (e: React.KeyboardEvent<HTMLInputElement>) => {
@@ -481,13 +736,14 @@ export const ItemInvoiceBody = forwardRef<BodyHandle, BodyProps>(function ItemIn
                 setPartyText(l.name);
                 const code = stateCodeOfGstin(l.gstin) || stateCode(l.state);
                 setPos(code ? stateName(code) : '');
+                const afterParty = gstOn && !hasInvSale ? 'pos' : useDefault ? 'i0-0' : 'sl';
                 if (canTrack && !initial?.items?.length && !pos) {
                   void pendingDocs(books.db, type.parent as 'Sales' | 'Purchase', 'invoice', l.id, props.date).then((d) => {
                     setDocs(d);
                     setTrackText('Not Applicable');
-                    focus(d.length ? 'track' : 'pos');
+                    focus(d.length ? 'track' : afterParty);
                   });
-                } else focus('pos');
+                } else focus(afterParty);
               }}
               onNoMatch={() => toast('Select the party from the list', 'err')}
               onCreate={(text) => window.dispatchEvent(new CustomEvent('tb:create-ledger', { detail: { text, rowIndex: -1 } }))}
@@ -515,12 +771,13 @@ export const ItemInvoiceBody = forwardRef<BodyHandle, BodyProps>(function ItemIn
                       ...d.lines.map((pl) => {
                         const it = items.find((x) => x.id === pl.item_id) ?? null;
                         const g = houses.find((x) => x.id === pl.godown_id) ?? houses[0] ?? null;
-                        return { item: it, text: it?.name ?? '', godown: g, godownText: g?.name ?? '', qty: fmtQty(pl.balance, 0), rate: fmtAmount(pl.rate), against: pl.movement_id, tracked: d.tracks_stock };
+                        const amt = lineAmount(pl.balance, pl.rate);
+                        return { item: it, text: it?.name ?? '', godown: g, godownText: g?.name ?? '', qty: fmtQty(pl.balance, 0), rate: fmtAmount(pl.rate), amountText: amt ? fmtAmount(amt, false) : '', against: pl.movement_id, tracked: d.tracks_stock };
                       }),
                       blank(houses[0]),
                     ]);
                   }
-                  focus('pos');
+                  focus(gstOn && !hasInvSale ? 'pos' : useDefault ? 'i0-0' : 'sl');
                 }}
                 onNoMatch={() => toast('Choose a tracking number or Not Applicable', 'err')}
                 onBackspaceEmpty={() => focus('party')}
@@ -528,34 +785,36 @@ export const ItemInvoiceBody = forwardRef<BodyHandle, BodyProps>(function ItemIn
             </div>
           </div>
         )}
-        <div className="flex items-center">
-          <span className={label}>Place of supply</span>
-          <span className="mr-2">:</span>
-          <input
-            className="tb-input w-[360px] font-bold"
-            data-cell="pos"
-            value={pos2}
-            onChange={(e) => {
-              touch();
-              setPos(e.target.value);
-            }}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter') {
-                e.preventDefault();
-                e.stopPropagation();
-                if (pos2 && !stateCode(pos2)) return toast('Enter a valid state name or code', 'err');
-                focus(useDefault ? 'i0-0' : 'sl');
-              } else if (e.key === 'Backspace' && pos2 === '') {
-                e.preventDefault();
-                focus('party');
-              }
-            }}
-          />
-          <span className="ml-3 text-xs italic text-[#7a7a7a]">{posCode ? (intra ? 'Intra-state: CGST + SGST' : 'Inter-state: IGST') : ''}</span>
-        </div>
+        {gstOn && !hasInvSale && (
+          <div className="flex items-center">
+            <span className={label}>Place of supply</span>
+            <span className="mr-2">:</span>
+            <input
+              className="tb-input w-[360px] font-bold"
+              data-cell="pos"
+              value={pos2}
+              onChange={(e) => {
+                touch();
+                setPos(e.target.value);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  if (pos2 && !stateCode(pos2)) return toast('Enter a valid state name or code', 'err');
+                  focus(useDefault ? 'i0-0' : 'sl');
+                } else if (e.key === 'Backspace' && pos2 === '') {
+                  e.preventDefault();
+                  focus('party');
+                }
+              }}
+            />
+            <span className="ml-3 text-xs italic text-[#7a7a7a]">{posCode ? (intra ? 'Intra-state: CGST + SGST' : 'Inter-state: IGST') : 'Optional for 0% / Exempt'}</span>
+          </div>
+        )}
         {!useDefault && (
           <div className="flex items-center">
-            <span className={label}>{output ? 'Sales ledger' : 'Purchase ledger'}</span>
+            <span className={label}>{hasInvSale ? 'Investment ledger' : output ? 'Sales ledger' : 'Purchase ledger'}</span>
             <span className="mr-2">:</span>
             <div className="w-[360px]">
               <PickerInput
@@ -576,27 +835,33 @@ export const ItemInvoiceBody = forwardRef<BodyHandle, BodyProps>(function ItemIn
                   focus('i0-0');
                 }}
                 onNoMatch={() => toast('Select a ledger from the list', 'err')}
-                onBackspaceEmpty={() => focus('pos')}
+                onBackspaceEmpty={() => focus(gstOn && !hasInvSale ? 'pos' : 'party')}
               />
             </div>
           </div>
         )}
       </div>
 
-      <div className={`mt-3 grid ${cols} ${head}`}>
+      <div className={`mt-3 grid ${head}`} style={gridCols}>
         <span className="pl-1">Name of Item</span>
         {multiHouse && <span>Godown</span>}
         <span className="pr-1 text-right">Quantity</span>
         <span className="pr-1 text-right">Rate</span>
+        <span className="pr-1 text-right">Disc %</span>
+        {showGstCol && <span className="pr-1 text-right">GST %</span>}
         <span className="pr-1 text-right">Amount</span>
       </div>
       <div className="flex-1 pt-2">
         {lines.map((l, i) => {
           const q = parseQty(l.qty);
-          const r = parseAmount(l.rate);
-          const amt = q && r !== null ? lineAmount(q, r, l.disc ?? 0) : 0;
+          const amt = effectiveLineAmount(l);
+          const shownAmt = l.amountText !== undefined ? l.amountText : (amt ? fmtAmount(amt, false) : '');
+          const unitSym = l.item?.unit ?? '';
+          const altUnit = l.item?.alt_unit_id ? unitById.get(l.item.alt_unit_id) : undefined;
+          const altEqv = q && altUnit && l.item?.alt_conversion ? `${((q / l.item.alt_conversion)).toFixed(2)} ${altUnit.symbol}` : '';
+          const gstBp = effectiveRateBp(l);
           return (
-            <div key={i} className={`grid ${cols} items-center`}>
+            <div key={i} className="grid items-center" style={gridCols}>
               <PickerInput
                 className="tb-input w-full font-bold"
                 value={l.text}
@@ -606,13 +871,14 @@ export const ItemInvoiceBody = forwardRef<BodyHandle, BodyProps>(function ItemIn
                 onChange={(t) => update(i, { text: t, item: null })}
                 onPick={(o) => pickItem(i, items.find((x) => x.id === o.id)!)}
                 onEmptyEnter={() => (i >= 1 ? finish() : false)}
+                onCreate={(text) => window.dispatchEvent(new CustomEvent('tb:create-stock-item', { detail: { text } }))}
                 onNoMatch={(t) => {
                   const code = t.trim().toLowerCase();
                   const hit = code ? items.find((x) => x.alias && x.alias.toLowerCase() === code) : undefined;
                   if (hit) return pickItem(i, hit);
-                  toast('Select an item from the list', 'err');
+                  toast('Select an item from the list (Alt+C to create)', 'err');
                 }}
-                onBackspaceEmpty={() => (i === 0 ? focus(useDefault ? 'pos' : 'sl') : focus(`i${i - 1}-2`))}
+                onBackspaceEmpty={() => (i === 0 ? focus(useDefault ? (gstOn && !hasInvSale ? 'pos' : 'party') : 'sl') : focus(`i${i - 1}-4`))}
               />
               {multiHouse && (
                 <PickerInput
@@ -630,55 +896,168 @@ export const ItemInvoiceBody = forwardRef<BodyHandle, BodyProps>(function ItemIn
                   onBackspaceEmpty={() => focus(`i${i}-0`)}
                 />
               )}
+              <div className="flex flex-col items-end">
+                <div className="flex w-full items-center gap-0.5">
+                  <input
+                    className={`tb-input ${num} w-full font-bold`}
+                    data-cell={`i${i}-1`}
+                    value={l.qty}
+                    onChange={(e) => {
+                      const nextQty = e.target.value;
+                      const pq = parseQty(nextQty);
+                      const pr = parseAmount(l.rate);
+                      if (l.manualAmount && l.amountText && pq) {
+                        const pa = parseAmount(l.amountText);
+                        if (pa) {
+                          update(i, { qty: nextQty, rate: fmtAmount(Math.round((pa * QTY_SCALE) / pq), false) });
+                          return;
+                        }
+                      }
+                      const nextAmt = pq && pr !== null ? lineAmount(pq, pr, l.disc ?? 0) : 0;
+                      update(i, { qty: nextQty, manualAmount: false, amountText: nextAmt ? fmtAmount(nextAmt, false) : '' });
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        const pq = parseQty(l.qty);
+                        if (!pq) return toast('Enter a valid quantity', 'err');
+                        const same = l.batches?.reduce((a, b) => a + b.qty, 0) === pq;
+                        const pr = parseAmount(l.rate);
+                        const nextAmt = !l.manualAmount && pr !== null ? lineAmount(pq, pr, l.disc ?? 0) : undefined;
+                        update(i, {
+                          qty: fmtQty(pq, 0),
+                          ...(same ? {} : { batches: undefined }),
+                          ...(nextAmt !== undefined ? { amountText: nextAmt ? fmtAmount(nextAmt, false) : '' } : {}),
+                        });
+                        const after = () => (needsBatch(l) ? setBatchFor(i) : focus(`i${i}-2`));
+                        if (l.item && party && !l.manualRate && !l.manualAmount && !l.against && kind === 'Sales' && !isInvestmentItem(l.item)) {
+                          void getItemPrice(books.db, { item_id: l.item.id, date: props.date, qty: pq, party_id: party.id }).then((p) => {
+                            if (p.source !== 'none') {
+                              const pa = lineAmount(pq, p.rate, p.disc_bp || 0);
+                              update(i, { rate: fmtAmount(p.rate), disc: p.disc_bp || 0, discText: p.disc_bp ? String(p.disc_bp / 100) : '', amountText: fmtAmount(pa, false) });
+                            }
+                            after();
+                          });
+                        } else after();
+                      } else if (e.key === 'Backspace' && l.qty === '') {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        focus(multiHouse ? `i${i}-g` : `i${i}-0`);
+                      }
+                    }}
+                  />
+                  {unitSym && <span className="shrink-0 pr-0.5 text-[11px] text-tb-muted">{unitSym}</span>}
+                </div>
+                {altEqv && <span className="pr-0.5 text-[10px] italic text-tb-muted">({altEqv})</span>}
+              </div>
+              <div className="flex w-full items-center gap-0.5">
+                <input
+                  className={`tb-input ${num} w-full font-bold`}
+                  data-cell={`i${i}-2`}
+                  value={l.rate}
+                  onChange={(e) => {
+                    const nextRate = e.target.value;
+                    const pq = parseQty(l.qty);
+                    const pr = parseAmount(nextRate);
+                    const nextAmt = pq && pr !== null ? lineAmount(pq, pr, l.disc ?? 0) : 0;
+                    update(i, { rate: nextRate, manualRate: true, manualAmount: false, amountText: nextAmt ? fmtAmount(nextAmt, false) : '' });
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      const p = parseAmount(l.rate);
+                      if (p === null) return toast('Enter a valid rate', 'err');
+                      const pq = parseQty(l.qty);
+                      const nextAmt = pq ? lineAmount(pq, p, l.disc ?? 0) : 0;
+                      update(i, { rate: fmtAmount(p), manualAmount: false, amountText: nextAmt ? fmtAmount(nextAmt, false) : '' });
+                      focus(`i${i}-3`);
+                    } else if (e.key === 'Backspace' && l.rate === '') {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      focus(`i${i}-1`);
+                    }
+                  }}
+                />
+                {unitSym && <span className="shrink-0 text-[10px] text-tb-muted">/{unitSym}</span>}
+              </div>
               <input
-                className={`tb-input ${num} w-full font-bold`}
-                data-cell={`i${i}-1`}
-                value={l.qty}
-                onChange={(e) => update(i, { qty: e.target.value })}
+                className={`tb-input ${num} w-full`}
+                data-cell={`i${i}-3`}
+                placeholder="0"
+                value={l.discText ?? (l.disc ? String(l.disc / 100) : '')}
+                onChange={(e) => {
+                  const nextDisc = e.target.value;
+                  const bp = parseDiscBp(nextDisc);
+                  const pq = parseQty(l.qty);
+                  const pr = parseAmount(l.rate);
+                  const nextAmt = pq && pr !== null ? lineAmount(pq, pr, bp) : 0;
+                  update(i, { discText: nextDisc, disc: bp, manualAmount: false, amountText: nextAmt ? fmtAmount(nextAmt, false) : '' });
+                }}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter') {
                     e.preventDefault();
                     e.stopPropagation();
-                    const q = parseQty(l.qty);
-                    if (!q) return toast('Enter a valid quantity', 'err');
-                    const same = l.batches?.reduce((a, b) => a + b.qty, 0) === q;
-                    update(i, { qty: fmtQty(q, 0), ...(same ? {} : { batches: undefined }) });
-                    const after = () => (needsBatch(l) ? setBatchFor(i) : focus(`i${i}-2`));
-                    if (l.item && party && !l.manualRate && !l.against) {
-                      void getItemPrice(books.db, { item_id: l.item.id, date: props.date, qty: q, party_id: party.id }).then((p) => {
-                        if (p.source !== 'none') update(i, { rate: fmtAmount(p.rate), disc: p.disc_bp || 0 });
-                        after();
-                      });
-                    } else after();
-                  } else if (e.key === 'Backspace' && l.qty === '') {
+                    focus(showGstCol ? `i${i}-t` : `i${i}-4`);
+                  } else if (e.key === 'Backspace' && !(l.discText ?? '')) {
                     e.preventDefault();
                     e.stopPropagation();
-                    focus(multiHouse ? `i${i}-g` : `i${i}-0`);
+                    focus(`i${i}-2`);
                   }
                 }}
               />
+              {showGstCol && (
+                <select
+                  className="tb-input w-full text-right text-xs"
+                  data-cell={`i${i}-t`}
+                  value={gstBp}
+                  onChange={(e) => {
+                    touch();
+                    update(i, { rateBp: Number(e.target.value) });
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      focus(`i${i}-4`);
+                    }
+                  }}
+                >
+                  {GST_RATES_BP.map((bp) => (
+                    <option key={bp} value={bp}>{rateLabel(bp)}</option>
+                  ))}
+                </select>
+              )}
               <input
                 className={`tb-input ${num} w-full font-bold`}
-                data-cell={`i${i}-2`}
-                value={l.rate}
-                onChange={(e) => update(i, { rate: e.target.value, manualRate: true })}
+                data-cell={`i${i}-4`}
+                value={shownAmt}
+                onChange={(e) => {
+                  const nextAmtText = e.target.value;
+                  const pa = parseAmount(nextAmtText);
+                  const pq = parseQty(l.qty);
+                  const backRate = pa && pq ? fmtAmount(Math.round((pa * QTY_SCALE) / pq), false) : l.rate;
+                  update(i, { amountText: nextAmtText, manualAmount: true, rate: pa && pq ? backRate : l.rate, disc: 0, discText: '' });
+                }}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter') {
                     e.preventDefault();
                     e.stopPropagation();
-                    const p = parseAmount(l.rate);
-                    if (p === null) return toast('Enter a valid rate', 'err');
-                    update(i, { rate: fmtAmount(p) });
+                    const pa = parseAmount(shownAmt);
+                    if (pa === null || pa <= 0) return toast('Enter a valid amount', 'err');
+                    const pq = parseQty(l.qty);
+                    const backRate = pq ? fmtAmount(Math.round((pa * QTY_SCALE) / pq), false) : l.rate;
+                    update(i, { amountText: fmtAmount(pa, false), manualAmount: true, ...(pq ? { rate: backRate } : {}) });
                     if (i === linesRef.current.length - 1) setLines((ls) => [...ls, blank(houses[0])]);
                     focus(`i${i + 1}-0`);
-                  } else if (e.key === 'Backspace' && l.rate === '') {
+                  } else if (e.key === 'Backspace' && shownAmt === '') {
                     e.preventDefault();
                     e.stopPropagation();
-                    focus(`i${i}-1`);
+                    focus(showGstCol ? `i${i}-t` : `i${i}-3`);
                   }
                 }}
               />
-              <span className="tb-num pr-1 font-bold">{amt ? fmtAmount(amt, false) : ''}</span>
             </div>
           );
         })}
@@ -687,11 +1066,13 @@ export const ItemInvoiceBody = forwardRef<BodyHandle, BodyProps>(function ItemIn
           const cell = `u${a.line_id}`;
           const v = userVals[a.line_id] ?? '';
           return (
-            <div key={a.line_id} className={`grid ${cols} items-center`}>
+            <div key={a.line_id} className="grid items-center" style={gridCols}>
               <span className="pl-10 font-bold italic">{a.ledger}</span>
               {multiHouse && <span />}
               <span />
               <span className="pr-1 text-right">{classLineRate(a)}</span>
+              <span />
+              {showGstCol && <span />}
               {a.editable ? (
                 <input
                   className={`tb-input ${num} w-full font-bold`}
@@ -749,15 +1130,81 @@ export const ItemInvoiceBody = forwardRef<BodyHandle, BodyProps>(function ItemIn
               </div>
             )}
           </div>
+        ) : hasInvSale || hasInvBuy ? (
+          <div className="flex-1 space-y-1 border-t border-tb-line pt-2 text-xs">
+            <div className="font-bold">{hasInvSale ? 'FIFO Capital Gains & Charges' : 'Investment Purchase Charges (Brokerage / Stamp Duty / STT)'}</div>
+            <div className="flex flex-wrap items-center gap-2">
+              {hasInvBuy && (
+                <select
+                  className="tb-input text-xs"
+                  value={chargesMode}
+                  onChange={(e) => {
+                    touch();
+                    setChargesMode(e.target.value as 'capitalize' | 'expense');
+                  }}
+                >
+                  <option value="capitalize">Capitalize into FIFO cost (Brokerage/Stamp Duty)</option>
+                  <option value="expense">Expense separately (STT/Fees)</option>
+                </select>
+              )}
+              {(hasInvSale || chargesMode === 'expense') && (
+                <div className="w-52">
+                  <PickerInput
+                    className="tb-input w-full"
+                    value={chargesLedgerText}
+                    title="Charges Ledger"
+                    options={chargeOpts}
+                    onChange={(t) => {
+                      setChargesLedgerText(t);
+                      setChargesLedger(null);
+                    }}
+                    onPick={(o) => {
+                      const l = ledgers.find((x) => x.id === o.id)!;
+                      setChargesLedger(l);
+                      setChargesLedgerText(l.name);
+                    }}
+                    onNoMatch={() => toast('Select a charges ledger', 'err')}
+                  />
+                </div>
+              )}
+              <input
+                className={`tb-input ${num} w-28`}
+                placeholder="Charges 0.00"
+                value={chargesText}
+                onChange={(e) => {
+                  touch();
+                  setChargesText(e.target.value);
+                }}
+              />
+            </div>
+            {hasInvSale && cgPreview?.error && <div className="text-red-700">{cgPreview.error}</div>}
+            {hasInvSale && cgPreview && !cgPreview.error && (
+              <div className="flex gap-4 text-[12px] text-tb-muted">
+                <span>FIFO Cost: <b className="text-tb-ink">{fmtAmount(cgPreview.cost, false)}</b></span>
+                <span>STCG/(L): <b className="text-tb-ink">{signedAmount(cgPreview.stcg)}</b></span>
+                <span>LTCG/(L): <b className="text-tb-ink">{signedAmount(cgPreview.ltcg)}</b></span>
+              </div>
+            )}
+            {hasGoodsLine && <div className="text-red-700">Note: Separate goods and investment entries into distinct vouchers.</div>}
+          </div>
         ) : (
           <div className="flex-1" />
         )}
         <div className="w-[340px] text-right">
-          <div className="flex justify-between"><span>Taxable value</span><span>{fmtAmount(preview.taxable, false)}</span></div>
+          <div className="flex justify-between"><span>{gstOn && !hasInvSale ? 'Taxable value' : hasInvSale ? 'Gross proceeds' : 'Sub total'}</span><span>{fmtAmount(preview.taxable, false)}</span></div>
           {preview.taxes.map(([n, a]) => (
             <div key={n} className="flex justify-between"><span className="italic text-[#7a7a7a]">{n}</span><span>{fmtAmount(a, false)}</span></div>
           ))}
-          <div className="mt-1 flex justify-between border-y border-tb-ink font-bold"><span>Total</span><span>{fmtAmount(preview.total, false)}</span></div>
+          {hasInvSale && (parseAmount(chargesText) ?? 0) > 0 && (
+            <div className="flex justify-between italic text-[#7a7a7a]"><span>Less: Charges</span><span>{fmtAmount(parseAmount(chargesText) ?? 0, false)}</span></div>
+          )}
+          {hasInvBuy && (parseAmount(chargesText) ?? 0) > 0 && (
+            <div className="flex justify-between italic text-[#7a7a7a]"><span>Add: Charges ({chargesMode === 'capitalize' ? 'capitalized' : 'expensed'})</span><span>{fmtAmount(parseAmount(chargesText) ?? 0, false)}</span></div>
+          )}
+          <div className="mt-1 flex justify-between border-y border-tb-ink font-bold">
+            <span>{hasInvSale ? 'Net receivable' : hasInvBuy && (parseAmount(chargesText) ?? 0) > 0 ? 'Total payable' : 'Total'}</span>
+            <span>{fmtAmount(hasInvSale ? Math.max(0, preview.total - (parseAmount(chargesText) ?? 0)) : hasInvBuy ? preview.total + (parseAmount(chargesText) ?? 0) : preview.total, false)}</span>
+          </div>
         </div>
       </div>
     </div>

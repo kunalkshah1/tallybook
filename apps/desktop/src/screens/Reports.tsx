@@ -5,8 +5,10 @@ import {
   fmtAmount,
   fmtDate,
   fmtDrCr,
+  fmtQty,
   groupSummary,
   groupSummaryDetailed,
+  investmentPeriodSummary,
   ledgerVouchers,
   outstandingAgeing,
   outstandings,
@@ -14,6 +16,7 @@ import {
   type BalanceSheet as BS,
   type DayBookRow,
   type GroupSummary,
+  type InvestmentPeriodSummary,
   type LedgerAgeing,
   type LedgerReport as LR,
   type Outstandings as OS,
@@ -26,6 +29,7 @@ import { useNav } from '../nav.tsx';
 import { useDialogs } from '../ui/Dialogs.tsx';
 import { VoucherScreen } from './Voucher.tsx';
 import { PayrollVoucherScreen } from './PayrollVoucher.tsx';
+import { StockItemReport } from './Inventory.tsx';
 import { isPayrollVoucher } from '@tallybook/core';
 import { saveTextFile } from '../files.ts';
 import { useFilter, useReportOptions } from './reportConfig.tsx';
@@ -153,6 +157,7 @@ const GS_DEFS = [
   { key: 'opening', label: 'Show opening balances', default: true },
   { key: 'txn', label: 'Show transactions (Debit / Credit)', default: true },
   { key: 'closing', label: 'Show closing balances', default: true },
+  { key: 'splitDrCr', label: 'Show Debit / Credit as separate columns', default: true },
   { key: 'hideZero', label: 'Hide ledgers and groups with zero balances', default: false },
   { key: 'detailed', label: 'Show detailed format (expand all groups)', default: false },
 ];
@@ -174,16 +179,45 @@ export function GroupSummaryReport({ groupId = null }: { groupId?: number | null
     () => (data?.rows ?? []).filter((r) => (!cfg.values.hideZero || r.opening || r.debit || r.credit || r.closing) && flt.match(r.name)),
     [data, cfg.values.hideZero, flt]
   );
+  const totals = useMemo(() => {
+    const top = (data?.rows ?? []).filter((r) => r.depth === 0);
+    const openDr = top.reduce((s, r) => s + (r.opening > 0 ? r.opening : 0), 0);
+    const openCr = top.reduce((s, r) => s + (r.opening < 0 ? -r.opening : 0), 0);
+    const dr = top.reduce((s, r) => s + r.debit, 0);
+    const cr = top.reduce((s, r) => s + r.credit, 0);
+    const closeDr = top.reduce((s, r) => s + (r.closing > 0 ? r.closing : 0), 0);
+    const closeCr = top.reduce((s, r) => s + (r.closing < 0 ? -r.closing : 0), 0);
+    return { openDr, openCr, dr, cr, closeDr, closeCr, openDiff: openDr - openCr, closeDiff: closeDr - closeCr };
+  }, [data]);
   const { sel, setSel, keys } = useSel(rows.length);
   const open = (i: number) => {
     const r = rows[i];
     if (!r || (r.kind === 'ledger' && r.id === 0)) return;
     nav.push(r.kind === 'group' ? <GroupSummaryReport groupId={r.id} /> : <LedgerReport ledgerId={r.id} />);
   };
+  const v = cfg.values;
+  const split = v.splitDrCr;
   const exportCsv = async () => {
     if (!data) return;
-    const lines = [['Particulars', 'Opening', 'Debit', 'Credit', 'Closing'], ...rows.map((r) => [r.name, fmtAmount(r.opening), fmtAmount(r.debit), fmtAmount(r.credit), fmtDrCr(r.closing)])];
-    const ok = await saveTextFile(`${data.title}.csv`, lines.map((l) => l.map(csvEscape).join(',')).join('\n'), 'text/csv');
+    const header = split
+      ? ['Particulars', ...(v.opening ? ['Opening Dr', 'Opening Cr'] : []), ...(v.txn ? ['Debit', 'Credit'] : []), ...(v.closing ? ['Closing Dr', 'Closing Cr'] : [])]
+      : ['Particulars', ...(v.opening ? ['Opening'] : []), ...(v.txn ? ['Debit', 'Credit'] : []), ...(v.closing ? ['Closing'] : [])];
+    const body = rows.map((r) =>
+      split
+        ? [
+            r.name,
+            ...(v.opening ? [r.opening > 0 ? fmtAmount(r.opening, false) : '', r.opening < 0 ? fmtAmount(-r.opening, false) : ''] : []),
+            ...(v.txn ? [fmtAmount(r.debit), fmtAmount(r.credit)] : []),
+            ...(v.closing ? [r.closing > 0 ? fmtAmount(r.closing, false) : '', r.closing < 0 ? fmtAmount(-r.closing, false) : ''] : []),
+          ]
+        : [
+            r.name,
+            ...(v.opening ? [fmtDrCr(r.opening)] : []),
+            ...(v.txn ? [fmtAmount(r.debit), fmtAmount(r.credit)] : []),
+            ...(v.closing ? [fmtDrCr(r.closing)] : []),
+          ]
+    );
+    const ok = await saveTextFile(`${data.title}.csv`, [header, ...body].map((l) => l.map(csvEscape).join(',')).join('\n'), 'text/csv');
     if (ok) toast('Exported', 'ok');
   };
   useScreen({
@@ -191,39 +225,146 @@ export function GroupSummaryReport({ groupId = null }: { groupId?: number | null
     keys: { ...keys, ...p.key, ...cfg.key, ...flt.key, Enter: () => open(sel), 'Alt+E': () => void exportCsv(), 'Alt+F1': () => setDetailed((d) => !d) },
     buttons: [p.button, { key: 'Alt+F1', label: detailed ? 'Condensed' : 'Detailed', run: () => setDetailed((d) => !d) }, cfg.button, flt.button, { key: 'Alt+E', label: 'Export (CSV)', run: () => void exportCsv() }],
   });
-  const v = cfg.values;
   const num = 'px-2 text-right tabular-nums';
   const tot = 'border-y-[3px] border-double border-tb-ink px-2 text-right tabular-nums';
+  const isTb = groupId === null;
+  const showDiff = isTb && split && (totals.openDiff !== 0 || totals.closeDiff !== 0);
+  const drCell = (n: number) => (n > 0 ? fmtAmount(n, false) : '');
+  const crCell = (n: number) => (n < 0 ? fmtAmount(-n, false) : '');
   return (
     <Frame title={data?.title ?? ''}>
       {flt.bar}
       <table className="w-full">
         <thead>
-          <tr className="text-left">
-            <th className={th}>Particulars</th>
-            {v.opening && <th className={`${th} text-right`}>Opening</th>}
-            {v.txn && <th className={`${th} text-right`}>Debit</th>}
-            {v.txn && <th className={`${th} text-right`}>Credit</th>}
-            {v.closing && <th className={`${th} text-right`}>Closing</th>}
-          </tr>
+          {split ? (
+            <>
+              <tr className="text-left">
+                <th className={th} rowSpan={2}>Particulars</th>
+                {v.opening && <th className={`${th} text-center`} colSpan={2}>Opening Balance</th>}
+                {v.txn && <th className={`${th} text-center`} colSpan={2}>Transactions</th>}
+                {v.closing && <th className={`${th} text-center`} colSpan={2}>Closing Balance</th>}
+              </tr>
+              <tr>
+                {v.opening && (
+                  <>
+                    <th className={`${th} text-right`}>Debit</th>
+                    <th className={`${th} text-right`}>Credit</th>
+                  </>
+                )}
+                {v.txn && (
+                  <>
+                    <th className={`${th} text-right`}>Debit</th>
+                    <th className={`${th} text-right`}>Credit</th>
+                  </>
+                )}
+                {v.closing && (
+                  <>
+                    <th className={`${th} text-right`}>Debit</th>
+                    <th className={`${th} text-right`}>Credit</th>
+                  </>
+                )}
+              </tr>
+            </>
+          ) : (
+            <tr className="text-left">
+              <th className={th}>Particulars</th>
+              {v.opening && <th className={`${th} text-right`}>Opening</th>}
+              {v.txn && <th className={`${th} text-right`}>Debit</th>}
+              {v.txn && <th className={`${th} text-right`}>Credit</th>}
+              {v.closing && <th className={`${th} text-right`}>Closing</th>}
+            </tr>
+          )}
         </thead>
         <tbody>
           {rows.map((r, i) => (
             <tr key={`${r.kind}-${r.id}`} className={rowCls(i === sel, r.kind === 'group' ? 'font-bold' : '')} onMouseEnter={() => setSel(i)} onClick={() => open(i)}>
               <td className="px-2" style={{ paddingLeft: 8 + r.depth * 18 }}>{r.name}</td>
-              {v.opening && <td className={num}>{fmtDrCr(r.opening)}</td>}
-              {v.txn && <td className={num}>{fmtAmount(r.debit)}</td>}
-              {v.txn && <td className={num}>{fmtAmount(r.credit)}</td>}
-              {v.closing && <td className={num}>{fmtDrCr(r.closing)}</td>}
+              {split ? (
+                <>
+                  {v.opening && (
+                    <>
+                      <td className={num}>{drCell(r.opening)}</td>
+                      <td className={num}>{crCell(r.opening)}</td>
+                    </>
+                  )}
+                  {v.txn && (
+                    <>
+                      <td className={num}>{fmtAmount(r.debit)}</td>
+                      <td className={num}>{fmtAmount(r.credit)}</td>
+                    </>
+                  )}
+                  {v.closing && (
+                    <>
+                      <td className={num}>{drCell(r.closing)}</td>
+                      <td className={num}>{crCell(r.closing)}</td>
+                    </>
+                  )}
+                </>
+              ) : (
+                <>
+                  {v.opening && <td className={num}>{fmtDrCr(r.opening)}</td>}
+                  {v.txn && <td className={num}>{fmtAmount(r.debit)}</td>}
+                  {v.txn && <td className={num}>{fmtAmount(r.credit)}</td>}
+                  {v.closing && <td className={num}>{fmtDrCr(r.closing)}</td>}
+                </>
+              )}
             </tr>
           ))}
+          {showDiff && (
+            <tr className="font-bold italic text-tb-muted">
+              <td className="px-2">Diff. in Opening Balances</td>
+              {v.opening && (
+                <>
+                  <td className={num}>{totals.openDiff < 0 ? fmtAmount(-totals.openDiff, false) : ''}</td>
+                  <td className={num}>{totals.openDiff > 0 ? fmtAmount(totals.openDiff, false) : ''}</td>
+                </>
+              )}
+              {v.txn && (
+                <>
+                  <td className={num} />
+                  <td className={num} />
+                </>
+              )}
+              {v.closing && (
+                <>
+                  <td className={num}>{totals.closeDiff < 0 ? fmtAmount(-totals.closeDiff, false) : ''}</td>
+                  <td className={num}>{totals.closeDiff > 0 ? fmtAmount(totals.closeDiff, false) : ''}</td>
+                </>
+              )}
+            </tr>
+          )}
           {data && (
             <tr className="font-bold">
               <td className="border-y-[3px] border-double border-tb-ink px-2">Grand Total</td>
-              {v.opening && <td className={tot}>{fmtDrCr(data.total.opening)}</td>}
-              {v.txn && <td className={tot}>{fmtAmount(data.total.debit, false)}</td>}
-              {v.txn && <td className={tot}>{fmtAmount(data.total.credit, false)}</td>}
-              {v.closing && <td className={tot}>{fmtDrCr(data.total.closing)}</td>}
+              {split ? (
+                <>
+                  {v.opening && (
+                    <>
+                      <td className={tot}>{fmtAmount(isTb ? Math.max(totals.openDr, totals.openCr) : totals.openDr, false)}</td>
+                      <td className={tot}>{fmtAmount(isTb ? Math.max(totals.openDr, totals.openCr) : totals.openCr, false)}</td>
+                    </>
+                  )}
+                  {v.txn && (
+                    <>
+                      <td className={tot}>{fmtAmount(totals.dr, false)}</td>
+                      <td className={tot}>{fmtAmount(totals.cr, false)}</td>
+                    </>
+                  )}
+                  {v.closing && (
+                    <>
+                      <td className={tot}>{fmtAmount(isTb ? Math.max(totals.closeDr, totals.closeCr) : totals.closeDr, false)}</td>
+                      <td className={tot}>{fmtAmount(isTb ? Math.max(totals.closeDr, totals.closeCr) : totals.closeCr, false)}</td>
+                    </>
+                  )}
+                </>
+              ) : (
+                <>
+                  {v.opening && <td className={tot}>{fmtDrCr(data.total.opening)}</td>}
+                  {v.txn && <td className={tot}>{fmtAmount(data.total.debit, false)}</td>}
+                  {v.txn && <td className={tot}>{fmtAmount(data.total.credit, false)}</td>}
+                  {v.closing && <td className={tot}>{fmtDrCr(data.total.closing)}</td>}
+                </>
+              )}
             </tr>
           )}
         </tbody>
@@ -259,14 +400,18 @@ interface LineOpts {
 }
 
 const amt = (n: number) => (n < 0 ? `(-)${fmtAmount(-n, false)}` : fmtAmount(n));
+const amt0 = (n: number) => (n < 0 ? `(-)${fmtAmount(-n, false)}` : fmtAmount(n, false));
 const fmtPct = (x: number) => `${(x * 100).toFixed(2)} %`;
 const sumRows = (rows: PlRow[]) => rows.reduce((s, r) => s + r.amount, 0);
 
-function toLines(prefix: string, rows: Row[], o: LineOpts): Line[] {
+const TRADING_CORE = new Set(['Opening Stock', 'Purchase Accounts', 'Sales Accounts', 'Closing Stock', 'Gross Profit c/o', 'Gross Loss c/o', 'Gross Profit b/f', 'Gross Loss b/f', 'Nett Profit', 'Nett Loss']);
+
+function toLines(prefix: string, rows: Row[], o: LineOpts & { keepTradingCore?: boolean }): Line[] {
   const out: Line[] = [];
   rows.forEach((r, i) => {
     const kids = (r.children ?? []).filter((c) => r.open || !o.hideZero || c.amount !== 0);
-    if (o.hideZero && r.amount === 0 && !r.bold && !kids.length) return;
+    const keep = !!o.keepTradingCore && TRADING_CORE.has(r.label);
+    if (o.hideZero && r.amount === 0 && !r.bold && !kids.length && !keep) return;
     const self = o.match(r.label);
     const shown = self ? kids : kids.filter((c) => o.match(c.label));
     if (!self && !shown.length) return;
@@ -338,7 +483,7 @@ function LineRow({ l, pct, selected, onHover, onOpen }: { l: Line; pct: boolean;
     >
       <td className="px-2" style={{ paddingLeft: 8 + l.depth * 20 + (total ? 12 : 0) }}>{total ? <span className="tb-spaced">Total</span> : l.label}</td>
       <td className={`${num} ${l.under ? 'border-b border-tb-ink' : ''}`}>{l.inner === undefined ? '' : amt(l.inner)}</td>
-      <td className={`${num} ${l.over || total ? 'border-t border-tb-ink' : ''} ${total ? 'border-b-[3px] border-double' : ''}`}>{l.outer === undefined ? '' : amt(l.outer)}</td>
+      <td className={`${num} ${l.over || total ? 'border-t border-tb-ink' : ''} ${total ? 'border-b-[3px] border-double' : ''}`}>{l.outer === undefined ? '' : (TRADING_CORE.has(l.label) || total || l.over ? amt0(l.outer) : amt(l.outer))}</td>
       {pct && <td className={`${num} text-[13px] font-normal italic`}>{l.pct == null || l.depth ? '' : fmtPct(l.pct)}</td>}
     </tr>
   );
@@ -373,7 +518,7 @@ function Statement({ title, sub, lines, total, pct, selected, onSelect, onOpen }
           <tr className="tb-grand font-bold">
             <td className="px-2"><span className="tb-spaced">Total</span></td>
             <td />
-            <td className="whitespace-nowrap px-2 text-right tabular-nums">{amt(total)}</td>
+            <td className="whitespace-nowrap px-2 text-right tabular-nums">{amt0(total)}</td>
             {pct && <td />}
           </tr>
         )}
@@ -400,7 +545,7 @@ function TwoSided({ left, right, sub, leftTitle, rightTitle, totalLeft, totalRig
 
 const PL_DEFS = [
   { key: 'vertical', label: 'Show Vertical Profit & Loss', default: false },
-  { key: 'gross', label: 'Show with Gross Profit', default: false },
+  { key: 'gross', label: 'Show with Gross Profit', default: true },
   { key: 'pct', label: 'Show Percentages', default: false },
   { key: 'hideZero', label: 'Exclude Accounts with zero Closing Balance', default: true },
 ];
@@ -425,29 +570,106 @@ function plVertical(d: PL, o: LineOpts): Line[] {
 
 export function ProfitLossReport() {
   const { books, period } = useStore();
+  const nav = useNav();
   const p = usePeriodKey();
   const cfg = useReportOptions('profit-loss', 'Profit & Loss A/c', PL_DEFS);
   const flt = useFilter();
   const drill = useDrill();
   const [detailed, setDetailed] = useState(false);
   const data = useLoad<PL>(() => profitAndLoss(books.db, period.from, period.to), [period]);
+  const inv = useLoad<InvestmentPeriodSummary>(() => investmentPeriodSummary(books.db, period.from, period.to).catch(() => ({
+    purchases: [], sales: [], opening_holdings: 0, closing_holdings: 0, total_purchases: 0, total_sales: 0, total_cost_basis: 0, total_stcg: 0, total_ltcg: 0, total_dividends: 0, total_dividend_tds: 0, total_charges: 0, net_return: 0, has_activity: false,
+  })), [period]);
   const v = cfg.values;
   const view = useMemo(() => {
     if (!data) return null;
     const o: LineOpts = { detailed, hideZero: v.hideZero, match: flt.match, base: v.pct && data.sales ? data.sales : null };
     if (v.vertical) return { vertical: plVertical(data, o), left: [], right: [], totalLeft: 0, totalRight: 0 };
-    if (!v.gross) return { vertical: null, left: toLines('l', data.single.left, o), right: toLines('r', data.single.right, o), totalLeft: data.single.totalLeft, totalRight: data.single.totalRight };
-    const [tl, tr] = pad(toLines('tl', data.trading.left, o), toLines('tr', data.trading.right, o), 'tp');
+    if (!v.gross) return { vertical: null, left: toLines('l', data.single.left, { ...o, keepTradingCore: true }), right: toLines('r', data.single.right, { ...o, keepTradingCore: true }), totalLeft: data.single.totalLeft, totalRight: data.single.totalRight };
+
+    // Combine Trading Goods + Shares/Mutual Funds into top Trading Account totals (moving realized STCG/LTCG out of Indirect section so Gross/Nett stay exact)
+    const invOpen = inv?.opening_holdings ?? 0;
+    const invBuy = inv?.total_purchases ?? 0;
+    const invSale = inv?.total_sales ?? 0;
+    const invClose = inv?.closing_holdings ?? 0;
+    const invGain = (inv?.total_stcg ?? 0) + (inv?.total_ltcg ?? 0);
+    const hasInv = !!inv?.has_activity;
+
+    const CG_INC = new Set(['Short Term Capital Gain', 'Long Term Capital Gain']);
+    const CG_EXP = new Set(['Short Term Capital Loss', 'Long Term Capital Loss']);
+
+    const tOs = (data.parts.openingStock?.amount ?? 0) + invOpen;
+    const tBuy = data.parts.purchases.amount + invBuy;
+    const tDe = data.parts.directExpenses.amount;
+    const tSale = data.parts.sales.amount + invSale;
+    const tDi = data.parts.directIncomes.amount;
+    const tCs = (data.parts.closingStock?.amount ?? 0) + invClose;
+    const combinedGross = (tSale + tDi + tCs) - (tOs + tBuy + tDe);
+    const tradingTotal = Math.max(tOs + tBuy + tDe + (combinedGross > 0 ? combinedGross : 0), tSale + tDi + tCs + (combinedGross < 0 ? -combinedGross : 0));
+
+    const osKids: PlRow[] = [
+      ...(data.parts.openingStock?.children ?? []),
+      ...(invOpen > 0 ? [{ kind: 'stock' as const, label: 'Opening Holdings (Shares/MF)', amount: invOpen }] : []),
+    ];
+    const buyKids: PlRow[] = [
+      ...(data.parts.purchases.children ?? []),
+      ...(inv?.purchases ?? []).map((r) => ({ kind: 'stock' as const, label: `${r.name} [${r.asset_type}]`, amount: r.amount })),
+    ];
+    const saleKids: PlRow[] = [
+      ...(data.parts.sales.children ?? []),
+      ...(inv?.sales ?? []).map((r) => ({ kind: 'stock' as const, label: `${r.name} [${r.asset_type}]`, amount: r.proceeds })),
+    ];
+    const csKids: PlRow[] = [
+      ...(data.parts.closingStock?.children ?? []),
+      ...(invClose > 0 ? [{ kind: 'stock' as const, label: 'Closing Holdings (Shares/MF @ FIFO)', amount: invClose }] : []),
+    ];
+
+    const tlRows: Row[] = [
+      { kind: 'stock', label: 'Opening Stock', amount: tOs, children: osKids },
+      { ...data.parts.purchases, amount: tBuy, children: buyKids },
+      ...(tDe ? [data.parts.directExpenses] : []),
+      ...(combinedGross >= 0 ? [{ label: 'Gross Profit c/o', amount: combinedGross, bold: true }] : []),
+    ];
+    const trRows: Row[] = [
+      { ...data.parts.sales, amount: tSale, children: saleKids },
+      ...(tDi ? [data.parts.directIncomes] : []),
+      { kind: 'stock', label: 'Closing Stock', amount: tCs, children: csKids },
+      ...(combinedGross < 0 ? [{ label: 'Gross Loss c/o', amount: -combinedGross, bold: true }] : []),
+    ];
+
+    // Strip CG gain/loss ledgers from Indirect Incomes/Expenses in P&L half if already rolled into Gross Profit
+    const stripKids = (row: PlRow, drop: Set<string>): PlRow => {
+      if (!hasInv) return row;
+      const children = (row.children ?? []).filter((c) => !drop.has(c.label));
+      return { ...row, children, amount: children.reduce((s, c) => s + c.amount, 0) };
+    };
+    const indExp = stripKids(data.parts.indirectExpenses, CG_EXP);
+    const indInc = stripKids(data.parts.indirectIncomes, CG_INC);
+    const plLeft: Row[] = [
+      ...(combinedGross < 0 ? [{ label: 'Gross Loss b/f', amount: -combinedGross, bold: true }] : []),
+      indExp,
+    ];
+    const plRight: Row[] = [
+      ...(combinedGross >= 0 ? [{ label: 'Gross Profit b/f', amount: combinedGross, bold: true }] : []),
+      indInc,
+    ];
+    const netAmt = combinedGross + indInc.amount - indExp.amount;
+    if (netAmt >= 0) plLeft.push({ label: 'Nett Profit', amount: netAmt, bold: true });
+    else plRight.push({ label: 'Nett Loss', amount: -netAmt, bold: true });
+    const plTotal = Math.max(sumRows(plLeft), sumRows(plRight));
+    void invGain;
+
+    const [tl, tr] = pad(toLines('tl', tlRows, { ...o, keepTradingCore: true }), toLines('tr', trRows, { ...o, keepTradingCore: true }), 'tp');
     const sub = (key: string, n: number): Line => ({ key, label: '', depth: 0, outer: n, over: true });
-    const [pl, pr] = pad(toLines('pl', data.pl.left, o), toLines('pr', data.pl.right, o), 'pp');
+    const [pl, pr] = pad(toLines('pl', plLeft, { ...o, keepTradingCore: true }), toLines('pr', plRight, { ...o, keepTradingCore: true }), 'pp');
     return {
       vertical: null,
-      left: [...tl, sub('tls', data.trading.totalLeft), gapLine('g1'), ...pl],
-      right: [...tr, sub('trs', data.trading.totalRight), gapLine('g2'), ...pr],
-      totalLeft: data.pl.totalLeft,
-      totalRight: data.pl.totalRight,
+      left: [...tl, sub('tls', tradingTotal), gapLine('g1'), ...pl],
+      right: [...tr, sub('trs', tradingTotal), gapLine('g2'), ...pr],
+      totalLeft: plTotal,
+      totalRight: plTotal,
     };
-  }, [data, detailed, v.hideZero, v.pct, v.vertical, v.gross, flt.match]);
+  }, [data, inv, detailed, v.hideZero, v.pct, v.vertical, v.gross, flt.match]);
   const all = useMemo(() => (view ? view.vertical ?? [...view.left, ...view.right] : []), [view]);
   const s = useLineSel(all);
   const toggle = () => setDetailed((d) => !d);
@@ -458,14 +680,144 @@ export function ProfitLossReport() {
   });
   if (!view) return null;
   const range = `${fmtDate(period.from)} to ${fmtDate(period.to)}`;
+  const signed = (n: number) => (n < 0 ? `(${fmtAmount(-n, false)})` : fmtAmount(n, false));
   return (
     <Frame title="Profit & Loss A/c" plain>
       {flt.bar}
-      {view.vertical ? (
-        <Statement title="Particulars" sub={range} lines={view.vertical} pct={v.pct} selected={s.selected} onSelect={s.setSelected} onOpen={drill} />
-      ) : (
-        <TwoSided leftTitle="Particulars" rightTitle="Particulars" sub={range} left={view.left} right={view.right} totalLeft={view.totalLeft} totalRight={view.totalRight} pct={v.pct} selected={s.selected} onSelect={s.setSelected} onOpen={drill} />
-      )}
+      <div className={inv?.has_activity ? 'min-h-[340px]' : 'h-full'}>
+        {view.vertical ? (
+          <Statement title="Particulars" sub={range} lines={view.vertical} pct={v.pct} selected={s.selected} onSelect={s.setSelected} onOpen={drill} />
+        ) : (
+          <TwoSided leftTitle="Particulars" rightTitle="Particulars" sub={range} left={view.left} right={view.right} totalLeft={view.totalLeft} totalRight={view.totalRight} pct={v.pct} selected={s.selected} onSelect={s.setSelected} onOpen={drill} />
+        )}
+      </div>
+      {inv?.has_activity && (() => {
+        const grossGain = inv.total_stcg + inv.total_ltcg;
+        const leftTotal = inv.opening_holdings + inv.total_purchases + (grossGain > 0 ? grossGain : 0);
+        const rightTotal = inv.total_sales + inv.closing_holdings + (grossGain < 0 ? -grossGain : 0);
+        return (
+          <div className="mt-4 border-t-2 border-tb-ink bg-tb-paper/40 px-2 pb-4 pt-2 text-[13px]">
+            <div className="mb-1 flex items-center justify-between">
+              <span className="font-bold">Shares &amp; Mutual Funds — Trading Account Summary (Opening, Purchases, Sales, Closing &amp; Gross Gain)</span>
+              <span className="text-[11px] italic text-tb-muted">Memo schedule; realized gains, dividends &amp; expensed charges are included in Nett Profit above.</span>
+            </div>
+            <div className="mb-3 grid grid-cols-2 border border-tb-ink bg-white text-[13px]">
+              <div className="border-r border-tb-ink">
+                <table className="w-full">
+                  <thead>
+                    <tr className="border-b border-tb-ink bg-tb-paper/60 text-xs">
+                      <th className="px-2 py-0.5 text-left">Particulars (Debit)</th>
+                      <th className="px-2 py-0.5 text-right">Amount</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr><td className="px-2 py-0.5 font-bold">Opening Stock (Holdings)</td><td className="px-2 py-0.5 text-right tabular-nums">{fmtAmount(inv.opening_holdings, false)}</td></tr>
+                    <tr><td className="px-2 py-0.5 font-bold">Purchases (Securities Bought)</td><td className="px-2 py-0.5 text-right tabular-nums">{fmtAmount(inv.total_purchases, false)}</td></tr>
+                    {grossGain >= 0 && (
+                      <tr><td className="px-2 py-0.5 font-bold italic">Gross Profit (Realized STCG + LTCG)</td><td className="px-2 py-0.5 text-right font-bold tabular-nums">{fmtAmount(grossGain, false)}</td></tr>
+                    )}
+                    <tr className="border-t border-tb-ink font-bold">
+                      <td className="px-2 py-0.5">Total</td>
+                      <td className="px-2 py-0.5 text-right tabular-nums">{fmtAmount(leftTotal, false)}</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+              <div>
+                <table className="w-full">
+                  <thead>
+                    <tr className="border-b border-tb-ink bg-tb-paper/60 text-xs">
+                      <th className="px-2 py-0.5 text-left">Particulars (Credit)</th>
+                      <th className="px-2 py-0.5 text-right">Amount</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr><td className="px-2 py-0.5 font-bold">Sales / Redemptions (Proceeds)</td><td className="px-2 py-0.5 text-right tabular-nums">{fmtAmount(inv.total_sales, false)}</td></tr>
+                    <tr><td className="px-2 py-0.5 font-bold">Closing Stock (Holdings @ FIFO)</td><td className="px-2 py-0.5 text-right tabular-nums">{fmtAmount(inv.closing_holdings, false)}</td></tr>
+                    {grossGain < 0 && (
+                      <tr><td className="px-2 py-0.5 font-bold italic">Gross Loss (Realized STCL + LTCL)</td><td className="px-2 py-0.5 text-right font-bold tabular-nums">{fmtAmount(-grossGain, false)}</td></tr>
+                    )}
+                    <tr className="border-t border-tb-ink font-bold">
+                      <td className="px-2 py-0.5">Total</td>
+                      <td className="px-2 py-0.5 text-right tabular-nums">{fmtAmount(rightTotal, false)}</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+            <div className="grid grid-cols-2 gap-6">
+              <div>
+                <div className="border-b border-tb-ink font-bold">Purchases Detail</div>
+                <table className="w-full text-xs">
+                  <thead>
+                    <tr className="border-b border-tb-line text-tb-muted">
+                      <th className="py-0.5 text-left">Security / Scheme</th>
+                      <th className="py-0.5 text-right">Qty</th>
+                      <th className="py-0.5 text-right">Purchase Value</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {inv.purchases.map((r) => (
+                      <tr key={r.item_id} className="cursor-pointer hover:bg-tb-sel" onClick={() => nav.push(<StockItemReport itemId={r.item_id} />)}>
+                        <td className="py-0.5">{r.name} <span className="italic text-tb-muted">[{r.asset_type}]</span></td>
+                        <td className="py-0.5 text-right tabular-nums">{fmtQty(r.qty, 0, r.unit)}</td>
+                        <td className="py-0.5 text-right tabular-nums">{fmtAmount(r.amount, false)}</td>
+                      </tr>
+                    ))}
+                    {inv.purchases.length === 0 && <tr><td colSpan={3} className="py-1 italic text-tb-muted">No investment purchases in this period</td></tr>}
+                    <tr className="border-t border-tb-ink font-bold">
+                      <td colSpan={2} className="py-0.5">Total Purchases</td>
+                      <td className="py-0.5 text-right tabular-nums">{fmtAmount(inv.total_purchases, false)}</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+              <div>
+                <div className="border-b border-tb-ink font-bold">Sales / Redemptions &amp; FIFO Realized Gains</div>
+                <table className="w-full text-xs">
+                  <thead>
+                    <tr className="border-b border-tb-line text-tb-muted">
+                      <th className="py-0.5 text-left">Security / Scheme</th>
+                      <th className="py-0.5 text-right">Qty</th>
+                      <th className="py-0.5 text-right">Sales Value</th>
+                      <th className="py-0.5 text-right">FIFO Cost</th>
+                      <th className="py-0.5 text-right">STCG/(L)</th>
+                      <th className="py-0.5 text-right">LTCG/(L)</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {inv.sales.map((r) => (
+                      <tr key={r.item_id} className="cursor-pointer hover:bg-tb-sel" onClick={() => nav.push(<StockItemReport itemId={r.item_id} />)}>
+                        <td className="py-0.5">{r.name}</td>
+                        <td className="py-0.5 text-right tabular-nums">{fmtQty(r.qty, 0, r.unit)}</td>
+                        <td className="py-0.5 text-right tabular-nums">{fmtAmount(r.proceeds, false)}</td>
+                        <td className="py-0.5 text-right tabular-nums">{fmtAmount(r.cost_basis, false)}</td>
+                        <td className="py-0.5 text-right tabular-nums">{signed(r.stcg)}</td>
+                        <td className="py-0.5 text-right tabular-nums">{signed(r.ltcg)}</td>
+                      </tr>
+                    ))}
+                    {inv.sales.length === 0 && <tr><td colSpan={6} className="py-1 italic text-tb-muted">No investment sales in this period</td></tr>}
+                    <tr className="border-t border-tb-ink font-bold">
+                      <td colSpan={2} className="py-0.5">Total Sales</td>
+                      <td className="py-0.5 text-right tabular-nums">{fmtAmount(inv.total_sales, false)}</td>
+                      <td className="py-0.5 text-right tabular-nums">{fmtAmount(inv.total_cost_basis, false)}</td>
+                      <td className="py-0.5 text-right tabular-nums">{signed(inv.total_stcg)}</td>
+                      <td className="py-0.5 text-right tabular-nums">{signed(inv.total_ltcg)}</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+            <div className="mt-2 flex flex-wrap gap-x-6 gap-y-1 border-t border-tb-line pt-1 text-xs">
+              <span>STCG/(L): <b className="tabular-nums">{signed(inv.total_stcg)}</b></span>
+              <span>LTCG/(L): <b className="tabular-nums">{signed(inv.total_ltcg)}</b></span>
+              <span>Dividends: <b className="tabular-nums">{fmtAmount(inv.total_dividends, false)}</b></span>
+              <span>Expensed Charges: <b className="tabular-nums">{fmtAmount(inv.total_charges, false)}</b></span>
+              <span>Net Investment Return: <b className="tabular-nums">{signed(inv.net_return)}</b></span>
+            </div>
+          </div>
+        );
+      })()}
     </Frame>
   );
 }

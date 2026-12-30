@@ -110,7 +110,7 @@ export interface GroupSummary {
 async function addOpeningStock(db: Db, tree: Tree, totals: Map<number, Totals>, from: string, to: string): Promise<{ value: number; groupId: number | null }> {
   const sih = tree.groups.find((g) => g.name === 'Stock-in-Hand');
   if (!sih || !(await db.select('SELECT 1 FROM stock_items LIMIT 1')).length) return { value: 0, groupId: null };
-  const value = (await stockSummary(db, from, to)).opening_value;
+  const value = (await stockSummary(db, from, to, { excludeInvestments: true })).opening_value;
   if (!value) return { value: 0, groupId: sih.id };
   let g: Group | undefined = sih;
   while (g) {
@@ -203,12 +203,13 @@ export async function profitAndLoss(db: Db, from: string, to: string): Promise<P
   const indirectInc = inc('Indirect Incomes');
 
   const hasItems = !!(await db.select('SELECT 1 FROM stock_items LIMIT 1')).length;
-  const stock = hasItems ? await stockSummary(db, from, to) : null;
+  const stock = hasItems ? await stockSummary(db, from, to, { excludeInvestments: true }) : null;
+  const hasTrading = !!stock && stock.rows.length > 0;
   const openingStock = stock?.opening_value ?? 0;
   const closingStock = stock?.closing_value ?? 0;
   const items = (pick: (r: StockRow) => number): PlRow[] => (stock?.rows ?? []).filter((r) => pick(r) !== 0).map((r) => ({ kind: 'stock', label: r.name, amount: pick(r) }));
-  const os: PlRow | null = stock ? { kind: 'stock', label: 'Opening Stock', amount: openingStock, children: items((r) => r.opening_value) } : null;
-  const cs: PlRow | null = stock ? { kind: 'stock', label: 'Closing Stock', amount: closingStock, children: items((r) => r.closing_value) } : null;
+  const os: PlRow | null = hasTrading ? { kind: 'stock', label: 'Opening Stock', amount: openingStock, children: items((r) => r.opening_value) } : null;
+  const cs: PlRow | null = hasTrading ? { kind: 'stock', label: 'Closing Stock', amount: closingStock, children: items((r) => r.closing_value) } : null;
   const gross = sales.amount + directInc.amount - purchases.amount - directExp.amount + closingStock - openingStock;
   const tl: PlRow[] = os ? [os, purchases, directExp] : [purchases, directExp];
   const tr: PlRow[] = cs ? [sales, directInc, cs] : [sales, directInc];
@@ -270,9 +271,11 @@ export async function balanceSheet(db: Db, from: string, to: string): Promise<Ba
   }
   let closing = 0;
   if ((await db.select('SELECT 1 FROM stock_items LIMIT 1')).length) {
-    const st = await stockSummary(db, from, to);
+    const st = await stockSummary(db, from, to, { excludeInvestments: true });
     closing = st.closing_value;
-    assets.push({ kind: 'stock', label: 'Closing Stock', amount: closing, children: st.rows.filter((r) => r.closing_value !== 0).map((r) => ({ kind: 'stock', label: r.name, amount: r.closing_value })) });
+    if (st.rows.length > 0) {
+      assets.push({ kind: 'stock', label: 'Closing Stock', amount: closing, children: st.rows.filter((r) => r.closing_value !== 0).map((r) => ({ kind: 'stock', label: r.name, amount: r.closing_value })) });
+    }
   }
   const period = (amount: number): PlRow[] => [{ label: 'Current Period', amount }];
   if (pl.net >= 0) liabilities.push({ label: 'Profit & Loss A/c', amount: pl.net, bold: true, children: period(pl.net) });
@@ -771,7 +774,7 @@ export async function ratioAnalysis(db: Db, from: string, to: string): Promise<R
   const t = (name: string) => totals.get(tree.groups.find((g) => g.name === name)!.id)!;
   const pl = await profitAndLoss(db, from, to);
   const hasItems = !!(await db.select('SELECT 1 FROM stock_items LIMIT 1')).length;
-  const closingStock = hasItems ? (await stockSummary(db, from, to)).closing_value : 0;
+  const closingStock = hasItems ? (await stockSummary(db, from, to, { excludeInvestments: true })).closing_value : 0;
   const stockHand = closingStock + t('Stock-in-Hand').closing;
   const ca = t('Current Assets').closing + closingStock;
   const cl = -t('Current Liabilities').closing;
@@ -848,7 +851,7 @@ async function balanceMovement(db: Db, from: string, to: string) {
   const { tree, totals } = await groupTotals(db, from, to);
   const pl = await profitAndLoss(db, from, to);
   const hasItems = !!(await db.select('SELECT 1 FROM stock_items LIMIT 1')).length;
-  const stock = hasItems ? await stockSummary(db, from, to) : null;
+  const stock = hasItems ? await stockSummary(db, from, to, { excludeInvestments: true }) : null;
   const delta = (name: string) => {
     const g = tree.groups.find((x) => x.name === name);
     if (!g) return 0;

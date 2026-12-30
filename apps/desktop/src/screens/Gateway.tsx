@@ -13,7 +13,9 @@ import { VoucherScreen } from './Voucher.tsx';
 import { BalanceSheetReport, DayBookReport, GroupSummaryReport, LedgerReport, OutstandingsReport, ProfitLossReport } from './Reports.tsx';
 import { Gstr1Report, Gstr3bReport } from './GstReports.tsx';
 import { ExportScreen, ImportScreen } from './DataTransfer.tsx';
-import { StockCategoryForm, GodownForm, GodownAlterList, PickStockItem, StockGroupForm, StockItemForm, StockSummaryReport, UnitForm } from './Inventory.tsx';
+import { StockCategoryAlterList, StockCategoryForm, GodownForm, GodownAlterList, PickStockItem, StockGroupAlterList, StockGroupForm, StockItemForm, StockSummaryReport, UnitAlterList, UnitForm } from './Inventory.tsx';
+import { CapitalGainsRegisterReport, CorporateActionsScreen, DividendsScreen, ImportInvestmentsScreen, OpenHoldingsReport } from './CapitalGains.tsx';
+import { FeaturesScreen } from './Features.tsx';
 import { CashBankBookReport, CashFlowReport, FundsFlowReport, RatioAnalysisReport, RegisterReport, StatisticsReport } from './Reports2.tsx';
 import {
   AttendanceSheetReport, AttendanceTypeAlterList, AttendanceTypeForm, EmployeeAlterList, EmployeeCategoryAlterList, EmployeeCategoryForm,
@@ -156,6 +158,9 @@ export function Gateway() {
   const [posOn, setPosOn] = useState(false);
   useEffect(() => void hasPosTypes(books.db).then(setPosOn).catch(() => setPosOn(false)), [books, version]);
   const inv = (m: MenuItem[]): MenuItem[] => (company?.inventory_enabled ? m : []);
+  const invOffHint: MenuItem[] = company?.inventory_enabled
+    ? []
+    : [{ label: 'Inventory Masters', heading: true }, { label: 'Enable Inventory (F11 Features)', run: () => { nav.pop(); nav.push(<FeaturesScreen />); } }];
   const pay = (kind: 'payrollCreate' | 'payrollAlter'): MenuItem[] =>
     company?.payroll_enabled
       ? [
@@ -181,6 +186,7 @@ export function Gateway() {
       { label: 'Unit', run: go.createUnit },
       { label: 'Godown', run: go.createGodown },
     ]),
+    ...invOffHint,
     ...(company?.cost_centres_enabled ? [{ label: 'Cost Centre Masters', heading: true } as MenuItem, { label: 'Cost Category', run: go.costCategoryNew }, { label: 'Cost Centre', run: go.costCentreNew }] : []),
     ...(tdsOn || tcsOn ? [{ label: 'Statutory Masters', heading: true } as MenuItem] : []),
     ...(tdsOn ? [{ label: 'TDS Nature of Payments', run: go.tdsNatures }] : []),
@@ -198,11 +204,15 @@ export function Gateway() {
     { label: 'Rate of Exchange', run: go.rateOfExchange },
     ...inv([
       { label: 'Inventory Masters', heading: true },
+      { label: 'Stock Group', run: () => nav.push(<StockGroupAlterList />) },
+      { label: 'Stock Category', run: () => nav.push(<StockCategoryAlterList />) },
       { label: 'Stock Item', run: go.alterStockItem },
       { label: 'Bill of Materials', run: () => nav.push(<BomGateway />) },
+      { label: 'Unit', run: () => nav.push(<UnitAlterList />) },
       { label: 'Godown', run: () => nav.push(<GodownAlterList />) },
       ...(company?.price_levels_enabled ? [{ label: 'Price Level', run: go.priceLevelAlter }] : []),
     ]),
+    ...invOffHint,
     ...(company?.cost_centres_enabled ? [{ label: 'Cost Centre Masters', heading: true } as MenuItem, { label: 'Cost Category', run: go.costCategoryAlter }, { label: 'Cost Centre', run: go.costCentreAlter }] : []),
     { label: 'Budgets', heading: true },
     { label: 'Budget', run: go.budgetAlter },
@@ -311,6 +321,12 @@ export function Gateway() {
                   { label: 'Receipt Variance Analysis', run: () => nav.push(<VarianceAnalysisReport mode="receipt" />) },
                 ]
               : []),
+            { label: 'Investments / Capital Gains', heading: true },
+            { label: 'Holdings / FIFO Lots', run: () => nav.push(<OpenHoldingsReport />) },
+            { label: 'Capital Gains Register', run: () => nav.push(<CapitalGainsRegisterReport />) },
+            { label: 'Corporate Actions (Bonus / Split)', run: () => nav.push(<CorporateActionsScreen />) },
+            { label: 'Dividend Register', run: () => nav.push(<DividendsScreen />) },
+            { label: 'Import Broker / MF CSV', run: () => nav.push(<ImportInvestmentsScreen />) },
             { label: 'Manufacturing', heading: true },
             { label: 'Cost Estimation', run: () => nav.push(<CostEstimationReport />) },
             { label: 'Job Costing', run: () => nav.push(<JobCostingReport />) },
@@ -355,6 +371,7 @@ export function Gateway() {
     buttons: [
       { key: 'F2', label: 'Date' },
       { key: 'F3', label: 'Company' },
+      { key: 'F11', label: 'Features', run: () => nav.push(<FeaturesScreen />) },
     ],
   });
 

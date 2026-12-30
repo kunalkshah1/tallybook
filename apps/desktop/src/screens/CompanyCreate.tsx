@@ -38,6 +38,7 @@ export function CompanyCreate() {
     { key: 'fy_start', label: 'Financial year beginning from', kind: 'date', required: true, initial: defaultFyStart() },
     { key: 'books_from', label: 'Books beginning from', kind: 'date', required: true, initial: defaultFyStart() },
     { key: 'currency_symbol', label: 'Base currency symbol', kind: 'text', initial: '₹' },
+    { key: 'inventory_enabled', label: 'Maintain inventory', kind: 'toggle', initial: true, heading: 'Features' },
     { key: 'gst_enabled', label: 'Enable Goods and Services Tax (GST)', kind: 'toggle', initial: true, heading: 'Statutory' },
     {
       key: 'gstin',
@@ -66,6 +67,7 @@ export function CompanyCreate() {
         fy_start: v.fy_start,
         books_from: v.books_from,
         currency_symbol: v.currency_symbol,
+        inventory_enabled: v.inventory_enabled ? 1 : 0,
         gst_enabled: v.gst_enabled ? 1 : 0,
         gstin: v.gst_enabled ? v.gstin : '',
         pan: v.pan,

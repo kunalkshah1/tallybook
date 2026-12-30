@@ -25,5 +25,6 @@ export * from './split.ts';
 export * from './group.ts';
 export * from './json-exchange.ts';
 export * from './stockx.ts';
+export * from './capital-gains.ts';
 export * from './excel.ts';
 export * from './tally-xml2.ts';

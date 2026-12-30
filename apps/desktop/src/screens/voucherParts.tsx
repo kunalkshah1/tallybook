@@ -70,7 +70,7 @@ export interface InitialData {
   place_of_supply?: string;
   reverse_charge?: boolean;
   lines?: { ledgerId: number; taxable: number; rate_bp: number }[];
-  items?: { item_id: number; godown_id: number | null; ledgerId: number | null; qty: number; rate: number; tracked?: number; batches?: BatchAllocInput[] }[];
+  items?: { item_id: number; godown_id: number | null; ledgerId: number | null; qty: number; rate: number; amount?: number; discount_bp?: number; tracked?: number; batches?: BatchAllocInput[] }[];
   entries?: { ledger_id: number; amount: number }[];
 }
 

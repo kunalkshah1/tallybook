@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { voucherClassUse, voucherForex, saveVoucherForex, type EntryForexInput, isMfgJournal, mfgVoucherTypes, type VoucherClass, voucherAllocations, type AllocationRow, batchAllocations, saveBatchAllocations, clearTracking, trackAgainst, canVoucher, currentUser, ensureDutyLedger, recordDeduction, saveEntryAllocations, type AllocationInput, type TdsPlan, bankAlloc, bankConfig, ensureBanking, saveBankAlloc, tdsCompany, STOCK_VOUCHER_TYPES, fmtDate, parseDate, weekday, todayIso, type BatchAllocInput, type BillInput, type Group, type Ledger, type VoucherRow, type VoucherType } from '@tallybook/core';
+import { clearCapitalGainMatches, voucherClassUse, voucherForex, saveVoucherForex, type EntryForexInput, isMfgJournal, mfgVoucherTypes, type VoucherClass, voucherAllocations, type AllocationRow, batchAllocations, saveBatchAllocations, clearTracking, trackAgainst, canVoucher, currentUser, ensureDutyLedger, recordDeduction, saveEntryAllocations, type AllocationInput, type TdsPlan, bankAlloc, bankConfig, ensureBanking, saveBankAlloc, tdsCompany, STOCK_VOUCHER_TYPES, fmtDate, parseDate, weekday, todayIso, type BatchAllocInput, type BillInput, type Group, type Ledger, type VoucherRow, type VoucherType } from '@tallybook/core';
 import { showAccessDenied, useScreen } from '../registry.ts';
 import { useStore } from '../store.tsx';
 import { registerUnsaved } from '../unsaved.ts';
@@ -18,6 +18,7 @@ import { EWayBillDetailsForm, IrnDetailsForm } from './EInvoice.tsx';
 import { AccountingBody, InvoiceBody, type BodyHandle, type InitialData } from './voucherParts.tsx';
 import { INPUT_SUPPLY, OUTPUT_SUPPLY, ancestry, isUnder } from '../lib.ts';
 import { LedgerForm } from './MasterForms.tsx';
+import { StockItemForm } from './Inventory.tsx';
 
 const INVOICE_TYPES = ['Sales', 'Purchase', 'Credit Note', 'Debit Note'];
 const VOUCHER_BG: Record<string, string> = {
@@ -52,7 +53,7 @@ function toInitial(v: VoucherRow, ledgers: Ledger[], groups: Group[], invoice: b
     return {
       party_id: v.party_id,
       place_of_supply: v.place_of_supply,
-      items: v.stock.map((m) => ({ item_id: m.item_id, godown_id: m.godown_id ?? null, ledgerId: m.ledger_id ?? null, qty: m.qty, rate: m.rate, tracked: m.tracked, batches: batchMap.get(m.id) })),
+      items: v.stock.map((m) => ({ item_id: m.item_id, godown_id: m.godown_id ?? null, ledgerId: m.ledger_id ?? null, qty: m.qty, rate: m.rate, amount: Math.abs(m.amount), discount_bp: m.discount_bp, tracked: m.tracked, batches: batchMap.get(m.id) })),
       entries: v.entries.map((e) => ({ ledger_id: e.ledger_id, amount: e.amount })),
     };
   }
@@ -136,7 +137,9 @@ function Editor({ type, ledgers, groups, source, batchMap, forexMap, editing }: 
   const nav = useNav();
   const dialogs = useDialogs();
   const gst = !!company?.gst_enabled && INVOICE_TYPES.includes(type.parent);
-  const itemMode = !!company?.inventory_enabled && INVOICE_TYPES.includes(type.parent) && (source ? source.stock.length > 0 : true);
+  const canItemMode = !!company?.inventory_enabled && INVOICE_TYPES.includes(type.parent);
+  const startItemMode = canItemMode && (source ? source.stock.length > 0 : true);
+  const [itemMode, setItemMode] = useState(startItemMode);
   const startInvoice = gst && (source ? looksLikeInvoice(source, ledgers, groups) : true);
   const [invoice, setInvoice] = useState(startInvoice);
   const [resetKey, setResetKey] = useState(0);
@@ -261,8 +264,16 @@ function Editor({ type, ledgers, groups, source, batchMap, forexMap, editing }: 
       const d = (e as CustomEvent<{ text: string }>).detail;
       nav.push(<LedgerForm presetName={d.text} onSaved={() => bump()} />);
     };
+    const hItem = (e: Event) => {
+      const d = (e as CustomEvent<{ text: string }>).detail;
+      nav.push(<StockItemForm presetName={d.text} />);
+    };
     window.addEventListener('tb:create-ledger', h);
-    return () => window.removeEventListener('tb:create-ledger', h);
+    window.addEventListener('tb:create-stock-item', hItem);
+    return () => {
+      window.removeEventListener('tb:create-ledger', h);
+      window.removeEventListener('tb:create-stock-item', hItem);
+    };
   }, [nav, bump]);
 
   const commitDate = (): string | null => {
@@ -388,6 +399,7 @@ function Editor({ type, ledgers, groups, source, batchMap, forexMap, editing }: 
         const oldIds = source.stock.map((m) => m.id);
         const oldTrack = oldIds.length ? await books.db.select<{ movement_id: number; against_id: number; qty: number }>(`SELECT movement_id, against_id, qty FROM stockx_track WHERE movement_id IN (${oldIds.map(() => '?').join(', ')})`, oldIds) : [];
         for (const id of oldIds) await clearTracking(books.db, id);
+        await clearCapitalGainMatches(books.db, source.id);
         await books.updateVoucher(source.id, payload);
         if (built.after) await built.after(source.id);
         const fresh = await books.voucher(source.id);
@@ -450,6 +462,7 @@ function Editor({ type, ledgers, groups, source, batchMap, forexMap, editing }: 
     if (!editing || !source) return;
     if (!canVoucher(currentUser(), type.name, type.parent, 'delete')) return showAccessDenied();
     if (!(await dialogs.confirm('Delete ?', { title: 'Delete', def: false }))) return;
+    await clearCapitalGainMatches(books.db, source.id);
     await books.deleteVoucher(source.id);
     bump();
     toast('Voucher deleted', 'ok');
@@ -460,6 +473,7 @@ function Editor({ type, ledgers, groups, source, batchMap, forexMap, editing }: 
     if (!editing || !source) return;
     if (!canVoucher(currentUser(), type.name, type.parent, 'delete')) return showAccessDenied();
     if (!(await dialogs.confirm('Cancel Voucher ?', { title: 'Cancel voucher', def: false }))) return;
+    await clearCapitalGainMatches(books.db, source.id);
     await books.cancelVoucher(source.id);
     bump();
     toast('Voucher cancelled', 'ok');
@@ -492,15 +506,30 @@ function Editor({ type, ledgers, groups, source, batchMap, forexMap, editing }: 
       'Alt+I': () => (pos && body.current?.multiMode ? body.current.multiMode() : false),
       'Ctrl+H': () => {
         if (type.parent === 'Stock Journal' && !editing) return void nav.push(<ChangeVoucherMode current="Use for Stock Journal" onPick={(m) => m === 'Use for Manufacturing Journal' && nav.replace(<ManufacturingJournalScreen />)} />);
-        if (!gst || editing || itemMode || stockMode || pos) return false;
+        if ((!gst && !canItemMode) || editing || stockMode || pos) return false;
         if (body.current?.isDirty()) return toast('Clear the entries before changing the view', 'err');
-        setInvoice((v) => !v);
+        if (canItemMode) {
+          if (itemMode) {
+            setItemMode(false);
+            setInvoice(gst);
+          } else if (invoice && gst) {
+            setInvoice(false);
+          } else {
+            setItemMode(true);
+          }
+        } else {
+          setInvoice((v) => !v);
+        }
         setResetKey((k) => k + 1);
       },
     },
     buttons: [
       { key: 'F2', label: 'Date', run: () => dateRef.current?.focus() },
-      ...(type.parent === 'Stock Journal' && !editing ? [{ key: 'Ctrl+H', label: 'Change Mode', run: () => undefined }] : gst && !editing && !pos ? [{ key: 'Ctrl+H', label: invoice ? 'As Voucher' : 'Invoice View', run: () => undefined }] : []),
+      ...(type.parent === 'Stock Journal' && !editing
+        ? [{ key: 'Ctrl+H', label: 'Change Mode', run: () => undefined }]
+        : (gst || canItemMode) && !editing && !pos
+          ? [{ key: 'Ctrl+H', label: itemMode ? 'As Voucher' : invoice ? 'As Voucher' : canItemMode ? 'Item Invoice' : 'Invoice View', run: () => undefined }]
+          : []),
       { key: 'Alt+R', label: 'Remove Line', run: () => body.current?.removeLine() },
       ...(pos ? [{ key: 'Alt+I', label: 'Multi Mode Pymt', run: () => body.current?.multiMode?.(), disabled: !!vclass?.pos_class }] : []),
       ...(editing
@@ -568,7 +597,7 @@ function Editor({ type, ledgers, groups, source, batchMap, forexMap, editing }: 
       </div>
 
       {typeOpts && <Body
-        key={`${invoice}-${pos}-${resetKey}`}
+        key={`${itemMode}-${invoice}-${pos}-${resetKey}`}
         ref={body}
         type={type}
         ledgers={ledgers}

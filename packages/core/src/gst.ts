@@ -108,11 +108,14 @@ export async function planGstInvoice(
   const party = await books.ledger(partyId);
   if (!party) throw new CoreError('not_found', 'Party ledger not found');
   if (!lines.length) throw new CoreError('invalid', 'Add at least one supply line');
+  const gstOn = !!company.gst_enabled;
+  const effectiveLines = lines.map((l) => ({ ...l, rate_bp: gstOn ? l.rate_bp : 0 }));
+  const needsTax = gstOn && effectiveLines.some((l) => l.rate_bp > 0);
   const companyState = stateCodeOfGstin(company.gstin) || stateCode(company.state);
   const partyState = stateCodeOfGstin(party.gstin) || stateCode(party.state);
   const pos = stateCode(opts.placeOfSupply ?? '') || partyState || companyState;
-  if (!pos) throw new CoreError('invalid', 'Place of supply could not be determined; set the party state');
-  const intra = !!companyState && pos === companyState;
+  if (needsTax && !pos) throw new CoreError('invalid', 'Place of supply could not be determined; set the party state');
+  const intra = !needsTax || (!!companyState && pos === companyState);
 
   const outward = kind === 'Sales' || kind === 'Debit Note';
   const dir: Direction = kind === 'Sales' || kind === 'Credit Note' ? 'Output' : 'Input';
@@ -122,20 +125,22 @@ export async function planGstInvoice(
   const taxByLedger = new Map<number, number>();
   const supplyEntries: EntryInput[] = [];
   let taxable = 0;
-  for (const line of lines) {
+  for (const line of effectiveLines) {
     if (!Number.isInteger(line.taxable) || line.taxable <= 0) throw new CoreError('invalid', 'Taxable value must be positive');
     if (!GST_SLABS_BP.includes(line.rate_bp)) throw new CoreError('invalid', `Unsupported GST rate ${line.rate_bp / 100}%`);
     taxable += line.taxable;
     supplyEntries.push({ ledger_id: line.ledger_id, amount: -sign * line.taxable });
-    const split = gstSplit(line.taxable, line.rate_bp, intra);
-    const add = async (head: TaxHead, amt: number, bp: number) => {
-      if (!amt) return;
-      const l = await ensureTaxLedger(books, dir, head, bp);
-      taxByLedger.set(l.id, (taxByLedger.get(l.id) ?? 0) + amt);
-    };
-    await add('Central Tax', split.cgst, line.rate_bp / 2);
-    await add('State Tax', split.sgst, line.rate_bp / 2);
-    await add('Integrated Tax', split.igst, line.rate_bp);
+    if (line.rate_bp > 0) {
+      const split = gstSplit(line.taxable, line.rate_bp, intra);
+      const add = async (head: TaxHead, amt: number, bp: number) => {
+        if (!amt) return;
+        const l = await ensureTaxLedger(books, dir, head, bp);
+        taxByLedger.set(l.id, (taxByLedger.get(l.id) ?? 0) + amt);
+      };
+      await add('Central Tax', split.cgst, line.rate_bp / 2);
+      await add('State Tax', split.sgst, line.rate_bp / 2);
+      await add('Integrated Tax', split.igst, line.rate_bp);
+    }
   }
   const taxEntries: EntryInput[] = [...taxByLedger].map(([ledger_id, amt]) => ({ ledger_id, amount: -sign * amt }));
   const tax = [...taxByLedger.values()].reduce((s, v) => s + v, 0);

@@ -12,10 +12,11 @@ export const LEDGER_INT_FIELDS = [
   'is_ecommerce', 'rounding_limit', 'auto_reconcile', 'currency_id',
 ] as const;
 
-export const STOCK_ITEM_TEXT = ['part_no', 'costing_method', 'market_method', 'description', 'notes'] as const;
-export const STOCK_ITEM_INT = ['maintain_batches', 'track_expiry', 'min_order_qty', 'alt_unit_id', 'alt_conversion', 'enable_cost_tracking'] as const;
+export const STOCK_ITEM_TEXT = ['part_no', 'costing_method', 'market_method', 'description', 'notes', 'asset_type', 'isin', 'opening_buy_date'] as const;
+export const STOCK_ITEM_INT = ['maintain_batches', 'track_expiry', 'min_order_qty', 'alt_unit_id', 'alt_conversion', 'enable_cost_tracking', 'lt_holding_days', 'inv_ledger_id'] as const;
 
 export const MIGRATIONS: { table: string; column: string; ddl: string }[] = [
+  { table: 'units', column: 'uqc', ddl: "ALTER TABLE units ADD COLUMN uqc TEXT NOT NULL DEFAULT ''" },
   { table: 'company', column: 'job_work_enabled', ddl: 'ALTER TABLE company ADD COLUMN job_work_enabled INTEGER NOT NULL DEFAULT 0' },
   { table: 'godowns', column: 'third_party', ddl: 'ALTER TABLE godowns ADD COLUMN third_party INTEGER NOT NULL DEFAULT 0' },
   { table: 'company', column: 'price_levels_enabled', ddl: 'ALTER TABLE company ADD COLUMN price_levels_enabled INTEGER NOT NULL DEFAULT 0' },

@@ -9,6 +9,7 @@ export interface Unit {
   symbol: string;
   formal_name: string;
   decimals: number;
+  uqc?: string;
 }
 export interface StockGroup {
   id: number;
@@ -30,6 +31,12 @@ export interface Godown {
 
 export const THIRD_PARTY_KINDS = ['Not Applicable', 'Our Stock with Third Party', 'Third Party Stock with Us'] as const;
 const OWN_GODOWNS = ' AND COALESCE(m.godown_id, 1) NOT IN (SELECT id FROM godowns WHERE third_party = 2)';
+export const ASSET_TYPES = ['Goods', 'Equity Share', 'Equity Mutual Fund', 'Debt Mutual Fund', 'Other Capital Asset'] as const;
+export type AssetType = (typeof ASSET_TYPES)[number];
+export const TAXABILITY_KINDS = ['Taxable', 'Exempt', 'Nil Rated', 'Non-GST'] as const;
+
+export const isInvestmentItem = (it: Pick<StockItem, 'asset_type'>) => !!it.asset_type && it.asset_type !== 'Goods';
+
 export interface StockItem {
   id: number;
   guid: string;
@@ -53,12 +60,17 @@ export interface StockItem {
   market_method: string;
   description: string;
   notes: string;
+  asset_type: string;
+  isin: string;
+  opening_buy_date: string;
   maintain_batches: number;
   track_expiry: number;
   min_order_qty: number;
   alt_unit_id: number;
   alt_conversion: number;
   enable_cost_tracking: number;
+  lt_holding_days: number;
+  inv_ledger_id: number;
 }
 
 export const COSTING_METHODS = ['Avg Cost', 'FIFO', 'LIFO', 'Last Purchase Cost', 'Std Cost'] as const;
@@ -119,18 +131,35 @@ async function seedStockVoucherTypes(db: Db): Promise<boolean> {
 
 export async function units(db: Db): Promise<Unit[]> {
   await ensureInventory(db);
-  return db.select<Unit>('SELECT id, symbol, formal_name, decimals FROM units ORDER BY symbol');
+  return db.select<Unit>('SELECT id, symbol, formal_name, decimals, uqc FROM units ORDER BY symbol');
 }
 
-export async function createUnit(db: Db, input: { symbol: string; formal_name?: string; decimals?: number }): Promise<Unit> {
+export async function createUnit(db: Db, input: { symbol: string; formal_name?: string; decimals?: number; uqc?: string }): Promise<Unit> {
   await ensureInventory(db);
   const symbol = clean(input.symbol, 20);
   if (!symbol) throw new CoreError('invalid', 'Unit symbol is required');
   if (await one(db, 'SELECT 1 FROM units WHERE symbol = ?', [symbol])) throw new CoreError('conflict', `Unit "${symbol}" already exists`);
   const decimals = Math.min(3, Math.max(0, input.decimals ?? 0));
   const id = await nextId(db, 'units');
-  await db.batch([{ sql: 'INSERT INTO units (id, guid, symbol, formal_name, decimals) VALUES (?, ?, ?, ?, ?)', params: [id, newGuid(), symbol, clean(input.formal_name, 60), decimals] }]);
-  return (await one<Unit>(db, 'SELECT id, symbol, formal_name, decimals FROM units WHERE id = ?', [id]))!;
+  await db.batch([{ sql: 'INSERT INTO units (id, guid, symbol, formal_name, decimals, uqc) VALUES (?, ?, ?, ?, ?, ?)', params: [id, newGuid(), symbol, clean(input.formal_name, 60), decimals, clean(input.uqc, 20).toUpperCase()] }]);
+  return (await one<Unit>(db, 'SELECT id, symbol, formal_name, decimals, uqc FROM units WHERE id = ?', [id]))!;
+}
+
+export async function updateUnit(db: Db, id: number, input: { symbol: string; formal_name?: string; decimals?: number; uqc?: string }): Promise<Unit> {
+  await ensureInventory(db);
+  if (!(await one(db, 'SELECT 1 FROM units WHERE id = ?', [id]))) throw new CoreError('not_found', 'Unit not found');
+  const symbol = clean(input.symbol, 20);
+  if (!symbol) throw new CoreError('invalid', 'Unit symbol is required');
+  if (await one(db, 'SELECT 1 FROM units WHERE symbol = ? AND id <> ?', [symbol, id])) throw new CoreError('conflict', `Unit "${symbol}" already exists`);
+  const decimals = Math.min(3, Math.max(0, input.decimals ?? 0));
+  await db.batch([{ sql: 'UPDATE units SET symbol = ?, formal_name = ?, decimals = ?, uqc = ? WHERE id = ?', params: [symbol, clean(input.formal_name, 60), decimals, clean(input.uqc, 20).toUpperCase(), id] }]);
+  return (await one<Unit>(db, 'SELECT id, symbol, formal_name, decimals, uqc FROM units WHERE id = ?', [id]))!;
+}
+
+export async function deleteUnit(db: Db, id: number): Promise<void> {
+  if (id === 1) throw new CoreError('invalid', 'Default unit Nos cannot be deleted');
+  if (await one(db, 'SELECT 1 FROM stock_items WHERE unit_id = ? OR alt_unit_id = ?', [id, id])) throw new CoreError('conflict', 'This unit is used by stock items and cannot be deleted');
+  await db.batch([{ sql: 'DELETE FROM units WHERE id = ?', params: [id] }]);
 }
 
 export async function stockGroups(db: Db): Promise<StockGroup[]> {
@@ -146,6 +175,22 @@ export async function createStockGroup(db: Db, input: { name: string; alias?: st
   return (await one<StockGroup>(db, 'SELECT id, name, alias, parent_id FROM stock_groups WHERE id = ?', [id]))!;
 }
 
+export async function updateStockGroup(db: Db, id: number, input: { name: string; alias?: string; parent_id?: number | null }): Promise<StockGroup> {
+  const name = clean(input.name);
+  if (!name) throw new CoreError('invalid', 'Name is required');
+  if (!(await one(db, 'SELECT 1 FROM stock_groups WHERE id = ?', [id]))) throw new CoreError('not_found', 'Stock group not found');
+  if (await one(db, 'SELECT 1 FROM stock_groups WHERE name = ? AND id <> ?', [name, id])) throw new CoreError('conflict', `"${name}" already exists`);
+  if (input.parent_id === id) throw new CoreError('invalid', 'A stock group cannot be under itself');
+  await db.batch([{ sql: 'UPDATE stock_groups SET name = ?, alias = ?, parent_id = ? WHERE id = ?', params: [name, clean(input.alias), input.parent_id ?? null, id] }]);
+  return (await one<StockGroup>(db, 'SELECT id, name, alias, parent_id FROM stock_groups WHERE id = ?', [id]))!;
+}
+
+export async function deleteStockGroup(db: Db, id: number): Promise<void> {
+  if (await one(db, 'SELECT 1 FROM stock_groups WHERE parent_id = ?', [id])) throw new CoreError('conflict', 'Stock group has sub-groups');
+  if (await one(db, 'SELECT 1 FROM stock_items WHERE group_id = ?', [id])) throw new CoreError('conflict', 'Stock group has stock items');
+  await db.batch([{ sql: 'DELETE FROM stock_groups WHERE id = ?', params: [id] }]);
+}
+
 export async function stockCategories(db: Db): Promise<StockCategory[]> {
   return db.select<StockCategory>('SELECT id, name, parent_id FROM stock_categories ORDER BY name');
 }
@@ -157,6 +202,22 @@ export async function createStockCategory(db: Db, input: { name: string; parent_
   const id = await nextId(db, 'stock_categories');
   await db.batch([{ sql: 'INSERT INTO stock_categories (id, guid, name, parent_id) VALUES (?, ?, ?, ?)', params: [id, newGuid(), name, input.parent_id ?? null] }]);
   return (await one<StockCategory>(db, 'SELECT id, name, parent_id FROM stock_categories WHERE id = ?', [id]))!;
+}
+
+export async function updateStockCategory(db: Db, id: number, input: { name: string; parent_id?: number | null }): Promise<StockCategory> {
+  const name = clean(input.name);
+  if (!name) throw new CoreError('invalid', 'Name is required');
+  if (!(await one(db, 'SELECT 1 FROM stock_categories WHERE id = ?', [id]))) throw new CoreError('not_found', 'Stock category not found');
+  if (await one(db, 'SELECT 1 FROM stock_categories WHERE name = ? AND id <> ?', [name, id])) throw new CoreError('conflict', `"${name}" already exists`);
+  if (input.parent_id === id) throw new CoreError('invalid', 'A stock category cannot be under itself');
+  await db.batch([{ sql: 'UPDATE stock_categories SET name = ?, parent_id = ? WHERE id = ?', params: [name, input.parent_id ?? null, id] }]);
+  return (await one<StockCategory>(db, 'SELECT id, name, parent_id FROM stock_categories WHERE id = ?', [id]))!;
+}
+
+export async function deleteStockCategory(db: Db, id: number): Promise<void> {
+  if (await one(db, 'SELECT 1 FROM stock_categories WHERE parent_id = ?', [id])) throw new CoreError('conflict', 'Stock category has sub-categories');
+  if (await one(db, 'SELECT 1 FROM stock_items WHERE category_id = ?', [id])) throw new CoreError('conflict', 'Stock category has stock items');
+  await db.batch([{ sql: 'DELETE FROM stock_categories WHERE id = ?', params: [id] }]);
 }
 
 export async function godowns(db: Db): Promise<Godown[]> {
@@ -171,6 +232,13 @@ export async function updateGodown(db: Db, id: number, input: { name: string; pa
   if (input.parent_id === id) throw new CoreError('invalid', 'A godown cannot be under itself');
   await db.batch([{ sql: 'UPDATE godowns SET name = ?, parent_id = ?, third_party = ? WHERE id = ?', params: [name, input.parent_id ?? null, Math.min(2, Math.max(0, input.third_party ?? 0)), id] }]);
   return (await one<Godown>(db, 'SELECT id, name, parent_id, third_party FROM godowns WHERE id = ?', [id]))!;
+}
+
+export async function deleteGodown(db: Db, id: number): Promise<void> {
+  if (id === 1) throw new CoreError('invalid', 'Default godown Main Location cannot be deleted');
+  if (await one(db, 'SELECT 1 FROM godowns WHERE parent_id = ?', [id])) throw new CoreError('conflict', 'Godown has sub-godowns');
+  if (await one(db, 'SELECT 1 FROM stock_movements WHERE godown_id = ?', [id])) throw new CoreError('conflict', 'This godown has transactions and cannot be deleted');
+  await db.batch([{ sql: 'DELETE FROM godowns WHERE id = ?', params: [id] }]);
 }
 
 export async function createGodown(db: Db, input: { name: string; parent_id?: number | null; third_party?: number }): Promise<Godown> {
@@ -216,7 +284,13 @@ function itemValues(input: StockItemInput, unitId: number) {
     reorder_qty: input.reorder_qty ?? 0,
     standard_cost: input.standard_cost ?? 0,
     standard_price: input.standard_price ?? 0,
-    text: STOCK_ITEM_TEXT.map((f) => clean((input as Record<string, unknown>)[f], f === 'description' || f === 'notes' ? 300 : 60) || (f === 'costing_method' ? 'Avg Cost' : '')),
+    text: STOCK_ITEM_TEXT.map((f) => {
+      const val = clean((input as Record<string, unknown>)[f], f === 'description' || f === 'notes' ? 300 : 60);
+      if (val) return val;
+      if (f === 'costing_method') return 'Avg Cost';
+      if (f === 'asset_type') return 'Goods';
+      return '';
+    }),
     ints: STOCK_ITEM_INT.map((f) => Math.max(0, Math.trunc(Number((input as Record<string, unknown>)[f]) || 0))),
   };
 }
@@ -267,6 +341,7 @@ export interface ItemLine {
   ledger_id: number;
   qty: number;
   rate: number;
+  amount?: number;
   discount_bp?: number;
   rate_bp?: number;
   tracked?: boolean;
@@ -294,10 +369,12 @@ export async function planItemInvoice(
     if (!item) throw new CoreError('not_found', 'Stock item not found');
     if (!(l.qty > 0)) throw new CoreError('invalid', `Quantity for ${item.name} must be positive`);
     if (!(l.rate >= 0)) throw new CoreError('invalid', `Rate for ${item.name} cannot be negative`);
-    const amount = lineAmount(l.qty, l.rate, l.discount_bp ?? 0);
+    const amount = l.amount !== undefined && l.amount > 0 ? l.amount : lineAmount(l.qty, l.rate, l.discount_bp ?? 0);
     if (amount <= 0) throw new CoreError('invalid', `Amount for ${item.name} must be positive`);
-    supply.push({ ledger_id: l.ledger_id, taxable: amount, rate_bp: l.rate_bp ?? item.rate_bp });
-    stock.push({ item_id: l.item_id, godown_id: l.godown_id ?? 1, ledger_id: l.ledger_id, qty: out ? -l.qty : l.qty, rate: l.rate, amount, discount_bp: l.discount_bp ?? 0, tracked: l.tracked ? 1 : 0 });
+    const rate = l.amount !== undefined && l.amount > 0 && !l.rate ? Math.round((amount * QTY_SCALE) / l.qty) : l.rate;
+    const lineRateBp = item.taxability && /exempt|nil|non-gst/i.test(item.taxability) && l.rate_bp === undefined ? 0 : (l.rate_bp ?? item.rate_bp);
+    supply.push({ ledger_id: l.ledger_id, taxable: amount, rate_bp: lineRateBp });
+    stock.push({ item_id: l.item_id, godown_id: l.godown_id ?? 1, ledger_id: l.ledger_id, qty: out ? -l.qty : l.qty, rate, amount, discount_bp: l.discount_bp ?? 0, tracked: l.tracked ? 1 : 0 });
   }
   const plan = await planGstInvoice(books, kind, partyId, supply, opts);
   return { ...plan, stock };
@@ -327,8 +404,9 @@ interface Move {
   parent: string;
 }
 
-export async function stockSummary(db: Db, from: string, to: string): Promise<{ rows: StockRow[]; closing_value: number; opening_value: number }> {
-  const items = await stockItems(db);
+export async function stockSummary(db: Db, from: string, to: string, opts?: { excludeInvestments?: boolean }): Promise<{ rows: StockRow[]; closing_value: number; opening_value: number }> {
+  const allItems = await stockItems(db);
+  const items = opts?.excludeInvestments ? allItems.filter((it) => !isInvestmentItem(it)) : allItems;
   const moves = await db.select<Move>(
     `SELECT m.item_id, v.date, m.qty, m.amount, t.parent FROM stock_movements m JOIN vouchers v ON v.id = m.voucher_id JOIN voucher_types t ON t.id = v.type_id
      WHERE v.cancelled = 0 AND m.tracked = 0 AND v.date <= ? AND t.parent NOT IN ${ORDER_PARENTS_SQL}${OWN_GODOWNS} ORDER BY v.date, v.id, m.seq`,
