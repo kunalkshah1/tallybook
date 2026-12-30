@@ -15,6 +15,7 @@ import { Gstr1Report, Gstr3bReport } from './GstReports.tsx';
 import { ExportScreen, ImportScreen } from './DataTransfer.tsx';
 import { StockCategoryAlterList, StockCategoryForm, GodownForm, GodownAlterList, PickStockItem, StockGroupAlterList, StockGroupForm, StockItemForm, StockSummaryReport, UnitAlterList, UnitForm } from './Inventory.tsx';
 import { CapitalGainsRegisterReport, CorporateActionsScreen, DividendsScreen, ImportInvestmentsScreen, OpenHoldingsReport } from './CapitalGains.tsx';
+import { BankwiseFdReportScreen, ConsolidatedTaxReportScreen, FixedDepositsScreen } from './FixedDeposits.tsx';
 import { FeaturesScreen } from './Features.tsx';
 import { CashBankBookReport, CashFlowReport, FundsFlowReport, RatioAnalysisReport, RegisterReport, StatisticsReport } from './Reports2.tsx';
 import {
@@ -327,6 +328,10 @@ export function Gateway() {
             { label: 'Corporate Actions (Bonus / Split)', run: () => nav.push(<CorporateActionsScreen />) },
             { label: 'Dividend Register', run: () => nav.push(<DividendsScreen />) },
             { label: 'Import Broker / MF CSV', run: () => nav.push(<ImportInvestmentsScreen />) },
+            { label: 'Fixed Deposits & Tax', heading: true },
+            { label: 'Fixed Deposits Register', run: () => nav.push(<FixedDepositsScreen />) },
+            { label: 'Bank-wise FD & TDS Report', run: () => nav.push(<BankwiseFdReportScreen />) },
+            { label: 'Consolidated Tax Report (FD + MF + Eq)', run: () => nav.push(<ConsolidatedTaxReportScreen />) },
             { label: 'Manufacturing', heading: true },
             { label: 'Cost Estimation', run: () => nav.push(<CostEstimationReport />) },
             { label: 'Job Costing', run: () => nav.push(<JobCostingReport />) },

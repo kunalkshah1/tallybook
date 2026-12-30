@@ -12,6 +12,7 @@ import { HelpScreen, useUpdateCheck } from './screens/Help.tsx';
 import { LedgerReport } from './screens/Reports.tsx';
 import { StockSummaryReport } from './screens/Inventory.tsx';
 import { CapitalGainsRegisterReport, CorporateActionsScreen, DividendsScreen, ImportInvestmentsScreen, OpenHoldingsReport } from './screens/CapitalGains.tsx';
+import { BankwiseFdReportScreen, ConsolidatedTaxReportScreen, FixedDepositsScreen } from './screens/FixedDeposits.tsx';
 import { VoucherScreen } from './screens/Voucher.tsx';
 import { canCurrent, ensureJobWork, ensureMfg, ensureStockVoucherTypes, fmtDate, GROUP_READ_ONLY } from '@tallybook/core';
 import { saveTextFile } from './files.ts';
@@ -49,6 +50,9 @@ function GoTo() {
           { item: { id: 'ca', label: 'Corporate Actions (Bonus / Split)', sub: 'Investments / Capital Gains' }, run: () => go.nav.push(<CorporateActionsScreen />) },
           { item: { id: 'dv', label: 'Dividend Register', sub: 'Investments / Capital Gains' }, run: () => go.nav.push(<DividendsScreen />) },
           { item: { id: 'ci', label: 'Import Broker / MF CSV', sub: 'Investments / Capital Gains' }, run: () => go.nav.push(<ImportInvestmentsScreen />) },
+          { item: { id: 'fd', label: 'Fixed Deposits Register', sub: 'Fixed Deposits & Tax' }, run: () => go.nav.push(<FixedDepositsScreen />) },
+          { item: { id: 'fb', label: 'Bank-wise FD & TDS Report', sub: 'Fixed Deposits & Tax' }, run: () => go.nav.push(<BankwiseFdReportScreen />) },
+          { item: { id: 'ct', label: 'Consolidated Tax Report (FD + MF + Eq)', sub: 'Fixed Deposits & Tax' }, run: () => go.nav.push(<ConsolidatedTaxReportScreen />) },
         ]
       : []),
     { item: { id: 'rc', label: 'Bills Receivable', sub: 'Common Reports' }, run: go.receivables },
