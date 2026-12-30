@@ -1,5 +1,13 @@
 import { CoreError, one, type Db, type Stmt } from './db.ts';
 import type { Books, EntryInput, VoucherRow } from './books.ts';
+import {
+  EPF_EXEMPT_CONTRIB_LIMIT,
+  SEC_80CCD1B_LIMIT,
+  epfInterestSummary,
+  npsContributions,
+  type EpfInterestSummary,
+  type NpsContribution,
+} from './tax-payments.ts';
 
 export const SALARY_SCHEMA: string[] = [
   `CREATE TABLE IF NOT EXISTS salary_entries (
@@ -31,7 +39,7 @@ export const SALARY_SCHEMA: string[] = [
     is_metro INTEGER NOT NULL DEFAULT 1,
     is_govt_employer INTEGER NOT NULL DEFAULT 0,
     other_80c INTEGER NOT NULL DEFAULT 0,
-    meal_exempt_per_month INTEGER NOT NULL DEFAULT 220000
+    meal_exempt_per_month INTEGER NOT NULL DEFAULT 0
   )`,
 ];
 
@@ -71,7 +79,16 @@ export interface SalaryTaxSettings {
   is_metro: number;
   is_govt_employer: number;
   other_80c: number;
-  meal_exempt_per_month: number; // default ₹2,200/mo (₹50 × 2 meals × 22 days)
+  meal_exempt_per_month: number; // 0 = auto by FY rule (₹8,800/mo from FY 2026-27; ₹2,200/mo earlier)
+}
+
+/**
+ * Statutory default monthly cap for employer-provided meal cards/vouchers (2 meals × 22 working days):
+ * - From FY 2026-27 (Rule 15(5)(a), Income-tax Rules, 2026): ₹200 × 2 × 22 = ₹8,800/mo (₹1,05,600/yr), both New & Old Regime.
+ * - Up to FY 2025-26 (Rule 3(7)(iii), Income-tax Rules, 1962): ₹50 × 2 × 22 = ₹2,200/mo (₹26,400/yr), Old Regime only.
+ */
+export function defaultMealExemptPerMonth(fyStart: string): number {
+  return fyStart >= '2026-04-01' ? 8800_00 : 2200_00;
 }
 
 export function salaryTotals(e: Pick<SalaryEntry,
@@ -85,11 +102,12 @@ export function salaryTotals(e: Pick<SalaryEntry,
 }
 
 const cleanInt = (v: unknown) => Math.max(0, Math.round(Number(v) || 0));
+const cleanSignedInt = (v: unknown) => Math.round(Number(v) || 0);
 
 export async function getSalaryTaxSettings(db: Db): Promise<SalaryTaxSettings> {
   await ensureSalary(db);
   const row = await one<SalaryTaxSettings>(db, 'SELECT annual_rent_paid, is_metro, is_govt_employer, other_80c, meal_exempt_per_month FROM salary_tax_settings WHERE id = 1');
-  return row ?? { annual_rent_paid: 0, is_metro: 1, is_govt_employer: 0, other_80c: 0, meal_exempt_per_month: 2200_00 };
+  return row ?? { annual_rent_paid: 0, is_metro: 1, is_govt_employer: 0, other_80c: 0, meal_exempt_per_month: 0 };
 }
 
 export async function saveSalaryTaxSettings(db: Db, input: Partial<SalaryTaxSettings>): Promise<SalaryTaxSettings> {
@@ -124,21 +142,21 @@ export async function upsertSalaryEntry(db: Db, input: SalaryEntryInput): Promis
   const existing = await one<SalaryEntry>(db, 'SELECT * FROM salary_entries WHERE month = ?', [month]);
   const vals = [
     String(input.pay_date ?? existing?.pay_date ?? `${month}-28`).trim().slice(0, 10),
-    cleanInt(input.basic ?? existing?.basic),
-    cleanInt(input.hra ?? existing?.hra),
-    cleanInt(input.special_allowance ?? existing?.special_allowance),
-    cleanInt(input.conveyance_allowance ?? existing?.conveyance_allowance),
-    cleanInt(input.defrayal_allowance ?? existing?.defrayal_allowance),
-    cleanInt(input.meal_card ?? existing?.meal_card),
-    cleanInt(input.bonus ?? existing?.bonus),
-    cleanInt(input.other_earning ?? existing?.other_earning),
-    cleanInt(input.employer_nps ?? existing?.employer_nps),
-    cleanInt(input.pf_employee ?? existing?.pf_employee),
-    cleanInt(input.income_tax_tds ?? existing?.income_tax_tds),
-    cleanInt(input.profession_tax ?? existing?.profession_tax),
-    cleanInt(input.meal_deduction ?? existing?.meal_deduction),
-    cleanInt(input.employee_nps_1b ?? existing?.employee_nps_1b),
-    cleanInt(input.other_deduction ?? existing?.other_deduction),
+    cleanSignedInt(input.basic ?? existing?.basic),
+    cleanSignedInt(input.hra ?? existing?.hra),
+    cleanSignedInt(input.special_allowance ?? existing?.special_allowance),
+    cleanSignedInt(input.conveyance_allowance ?? existing?.conveyance_allowance),
+    cleanSignedInt(input.defrayal_allowance ?? existing?.defrayal_allowance),
+    cleanSignedInt(input.meal_card ?? existing?.meal_card),
+    cleanSignedInt(input.bonus ?? existing?.bonus),
+    cleanSignedInt(input.other_earning ?? existing?.other_earning),
+    cleanSignedInt(input.employer_nps ?? existing?.employer_nps),
+    cleanSignedInt(input.pf_employee ?? existing?.pf_employee),
+    cleanSignedInt(input.income_tax_tds ?? existing?.income_tax_tds),
+    cleanSignedInt(input.profession_tax ?? existing?.profession_tax),
+    cleanSignedInt(input.meal_deduction ?? existing?.meal_deduction),
+    cleanSignedInt(input.employee_nps_1b ?? existing?.employee_nps_1b),
+    cleanSignedInt(input.other_deduction ?? existing?.other_deduction),
     String(input.notes ?? existing?.notes ?? '').trim().slice(0, 300),
   ];
   if (existing) {
@@ -210,13 +228,13 @@ export async function postSalaryVoucher(
   };
 
   const entries: EntryInput[] = [];
-  if (net_pay > 0) entries.push({ ledger_id: opts.bank_ledger_id, amount: net_pay });
-  if (e.meal_deduction > 0) entries.push({ ledger_id: await getOrCreate('Pluxee Meal Card', 'Current Assets'), amount: e.meal_deduction });
-  if (e.pf_employee > 0) entries.push({ ledger_id: await getOrCreate('Provident Fund (EPF)', 'Investments'), amount: e.pf_employee });
-  if (e.income_tax_tds > 0) entries.push({ ledger_id: await getOrCreate('TDS Receivable', 'Loans & Advances (Asset)'), amount: e.income_tax_tds });
-  if (e.profession_tax > 0) entries.push({ ledger_id: await getOrCreate('Profession Tax', 'Indirect Expenses'), amount: e.profession_tax });
-  if (e.employee_nps_1b > 0) entries.push({ ledger_id: await getOrCreate('NPS Tier-I Account', 'Investments'), amount: e.employee_nps_1b });
-  if (e.other_deduction > 0) entries.push({ ledger_id: await getOrCreate('Salary Deductions', 'Indirect Expenses'), amount: e.other_deduction });
+  if (net_pay !== 0) entries.push({ ledger_id: opts.bank_ledger_id, amount: net_pay });
+  if (e.meal_deduction !== 0) entries.push({ ledger_id: await getOrCreate('Pluxee Meal Card', 'Current Assets'), amount: e.meal_deduction });
+  if (e.pf_employee !== 0) entries.push({ ledger_id: await getOrCreate('Provident Fund (EPF)', 'Investments'), amount: e.pf_employee });
+  if (e.income_tax_tds !== 0) entries.push({ ledger_id: await getOrCreate('TDS Receivable', 'Loans & Advances (Asset)'), amount: e.income_tax_tds });
+  if (e.profession_tax !== 0) entries.push({ ledger_id: await getOrCreate('Profession Tax', 'Indirect Expenses'), amount: e.profession_tax });
+  if (e.employee_nps_1b !== 0) entries.push({ ledger_id: await getOrCreate('NPS Tier-I Account', 'Investments'), amount: e.employee_nps_1b });
+  if (e.other_deduction !== 0) entries.push({ ledger_id: await getOrCreate('Salary Deductions', 'Indirect Expenses'), amount: e.other_deduction });
   entries.push({ ledger_id: await getOrCreate('Salary Income', 'Indirect Incomes'), amount: -total_earning });
 
   const vType = (await books.voucherTypes()).find((t) => t.parent === 'Journal')!;
@@ -264,9 +282,22 @@ export interface SalaryTaxSummary {
   // New Regime (u/s 202 / 115BAC)
   new_regime: {
     gross_salary: number;
+    meal_exempt: number;         // Rule 15(5)(a), IT Rules 2026: up to ₹8,800/mo (₹1,05,600/yr) from FY 2026-27
     std_deduction: number;
     employer_nps_80ccd2: number; // allowed up to 14% of Basic in New Regime from FY 2024-25!
     taxable_salary: number;
+  };
+  effective_meal_exempt_per_month: number;
+  nps_own: {
+    total: number;
+    entries: NpsContribution[];
+  };
+  epf_rule9d: {
+    employee_contrib: number;
+    threshold: number;
+    excess_contrib: number;
+    threshold_crossed: boolean;
+    interest: EpfInterestSummary;
   };
   // Old Regime
   old_regime: {
@@ -284,7 +315,12 @@ export interface SalaryTaxSummary {
 }
 
 export async function salaryTaxSummary(db: Db, from: string, to: string): Promise<SalaryTaxSummary> {
-  const [entries, settings] = await Promise.all([salaryEntriesForPeriod(db, from, to), getSalaryTaxSettings(db)]);
+  const [entries, settings, npsOwnEntries, epfInt] = await Promise.all([
+    salaryEntriesForPeriod(db, from, to),
+    getSalaryTaxSettings(db),
+    npsContributions(db, from, to),
+    epfInterestSummary(db, from, to),
+  ]);
   const t = {
     basic: 0, hra: 0, special_allowance: 0, conveyance_allowance: 0, defrayal_allowance: 0, meal_card: 0, bonus: 0, other_earning: 0, total_earning: 0,
     employer_nps: 0, pf_employee: 0, income_tax_tds: 0, profession_tax: 0, meal_deduction: 0, employee_nps_1b: 0, other_deduction: 0, total_deduction: 0, net_pay: 0,
@@ -316,11 +352,22 @@ export async function salaryTaxSummary(db: Db, from: string, to: string): Promis
   const gross_salary = t.total_earning;
   const hasSalary = gross_salary > 0;
 
-  // New Regime: Standard deduction ₹75,000 (Employer NPS u/s 80CCD(2) up to 14% of Basic is exempt over & above payslip earnings)
-  const newStd = hasSalary ? Math.min(gross_salary, 75000_00) : 0;
+  // Pluxee / Sodexo meal card exemption:
+  // - FY 2026-27+ (Rule 15(5)(a), IT Rules 2026): ₹200/meal × 2 × 22 = ₹8,800/mo (₹1,05,600/yr), BOTH New & Old Regime
+  // - FY ≤ 2025-26 (Rule 3(7)(iii), IT Rules 1962): ₹50/meal × 2 × 22 = ₹2,200/mo (₹26,400/yr), Old Regime only
+  const autoMealRate = defaultMealExemptPerMonth(from);
+  const effective_meal_exempt_per_month = settings.meal_exempt_per_month > 0 ? settings.meal_exempt_per_month : autoMealRate;
+  const mealValue = Math.max(0, t.meal_card > 0 ? t.meal_card : t.meal_deduction);
+  const mealCap = entries.length * effective_meal_exempt_per_month;
+  const meal_exempt = Math.min(mealValue, mealCap);
+
+  // New Regime: Meal voucher exemption (from FY 2026-27) + Standard deduction ₹75,000
+  // (Employer NPS u/s 80CCD(2) up to 14% of Basic is exempt over & above payslip earnings)
+  const newMealExempt = from >= '2026-04-01' ? meal_exempt : 0;
+  const newStd = hasSalary ? Math.min(Math.max(0, gross_salary - newMealExempt), 75000_00) : 0;
   const newNpsCap = Math.round((t.basic * 1400) / 10000);
   const newEmployerNps = Math.min(t.employer_nps, newNpsCap);
-  const newTaxable = Math.max(0, gross_salary - newStd);
+  const newTaxable = Math.max(0, gross_salary - newMealExempt - newStd);
 
   // Old Regime exemptions & deductions:
   // HRA u/s 10(13A): min(HRA received, Rent paid - 10% Basic, 50%/40% Basic)
@@ -328,27 +375,38 @@ export async function salaryTaxSummary(db: Db, from: string, to: string): Promis
   const basicPct = Math.round(t.basic * (settings.is_metro ? 0.5 : 0.4));
   const hra_exempt = settings.annual_rent_paid > 0 && t.hra > 0 ? Math.min(t.hra, rentExcess, basicPct) : 0;
 
-  // Pluxee / Sodexo meal card exemption: up to ₹2,200/month (configurable) per month worked, capped at actual meal card value
-  const mealValue = t.meal_card > 0 ? t.meal_card : t.meal_deduction;
-  const mealCap = entries.length * settings.meal_exempt_per_month;
-  const meal_exempt = Math.min(mealValue, mealCap);
-
   const oldStd = hasSalary ? Math.min(Math.max(0, gross_salary - hra_exempt - meal_exempt), 50000_00) : 0;
   const profession_tax_ded = Math.min(t.profession_tax, 2500_00);
   const oldNpsCap = Math.round((t.basic * (settings.is_govt_employer ? 1400 : 1000)) / 10000);
   const oldEmployerNps = Math.min(t.employer_nps, oldNpsCap);
+  const ownNpsTotal = npsOwnEntries.reduce((s, r) => s + r.amount, 0);
   const pf_and_other_80c = Math.min(t.pf_employee + settings.other_80c, 150000_00);
-  const nps_80ccd1b = Math.min(t.employee_nps_1b, 50000_00);
+  const nps_80ccd1b = Math.min(t.employee_nps_1b + ownNpsTotal, SEC_80CCD1B_LIMIT);
   const taxable_salary = Math.max(0, gross_salary - hra_exempt - meal_exempt - oldStd - profession_tax_ded);
   const total_via_deductions = pf_and_other_80c + nps_80ccd1b;
+
+  const epfExcess = Math.max(0, t.pf_employee - EPF_EXEMPT_CONTRIB_LIMIT);
 
   return {
     months_count: entries.length,
     entries,
     settings,
+    effective_meal_exempt_per_month,
+    nps_own: {
+      total: ownNpsTotal,
+      entries: npsOwnEntries,
+    },
+    epf_rule9d: {
+      employee_contrib: t.pf_employee,
+      threshold: EPF_EXEMPT_CONTRIB_LIMIT,
+      excess_contrib: epfExcess,
+      threshold_crossed: t.pf_employee > EPF_EXEMPT_CONTRIB_LIMIT,
+      interest: epfInt,
+    },
     totals: t,
     new_regime: {
       gross_salary,
+      meal_exempt: newMealExempt,
       std_deduction: newStd,
       employer_nps_80ccd2: newEmployerNps,
       taxable_salary: newTaxable,

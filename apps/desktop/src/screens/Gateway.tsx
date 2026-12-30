@@ -17,6 +17,7 @@ import { StockCategoryAlterList, StockCategoryForm, GodownForm, GodownAlterList,
 import { CapitalGainsRegisterReport, CorporateActionsScreen, DividendsScreen, ImportInvestmentsScreen, OpenHoldingsReport } from './CapitalGains.tsx';
 import { BankwiseFdReportScreen, ConsolidatedTaxReportScreen, FixedDepositsScreen } from './FixedDeposits.tsx';
 import { SalaryRegisterScreen } from './Salary.tsx';
+import { AdvanceTaxScreen, OtherIncomeScreen } from './TaxPayments.tsx';
 import { FeaturesScreen } from './Features.tsx';
 import { CashBankBookReport, CashFlowReport, FundsFlowReport, RatioAnalysisReport, RegisterReport, StatisticsReport } from './Reports2.tsx';
 import {
@@ -339,10 +340,13 @@ export function Gateway() {
     sub('Salary, FD & Tax', [
       { label: 'Salary', heading: true },
       book('Salary Register (Monthly Breakup)', () => nav.push(<SalaryRegisterScreen />)),
-      { label: 'Fixed Deposits', heading: true },
+      { label: 'Fixed Deposits & Other Income', heading: true },
       book('Fixed Deposits Register (Add / Edit)', () => nav.push(<FixedDepositsScreen />)),
       book('Bank-wise FD & TDS Report', () => nav.push(<BankwiseFdReportScreen />)),
-      { label: 'Tax Summary', heading: true },
+      book('Consolidated Interest & Dividend Income', () => nav.push(<OtherIncomeScreen />)),
+      book('Dividend Register (Per Security)', () => nav.push(<DividendsScreen />)),
+      { label: 'Tax Payments & Summary', heading: true },
+      book('Advance Tax (Quarterly) & Self-Assessment', () => nav.push(<AdvanceTaxScreen />)),
       book('Consolidated Tax Report (All Income)', () => nav.push(<ConsolidatedTaxReportScreen />)),
     ]),
     ...(statutory.length ? [sub('Statutory Reports', statutory)] : []),
@@ -372,10 +376,13 @@ export function Gateway() {
     { label: 'Salary, FD & Tax', run: () => nav.push(<SubMenu title="Salary, FD & Tax" items={[
       { label: 'Salary', heading: true },
       book('Salary Register (Monthly Breakup)', () => nav.push(<SalaryRegisterScreen />)),
-      { label: 'Fixed Deposits', heading: true },
+      { label: 'Fixed Deposits & Other Income', heading: true },
       book('Fixed Deposits Register (Add / Edit)', () => nav.push(<FixedDepositsScreen />)),
       book('Bank-wise FD & TDS Report', () => nav.push(<BankwiseFdReportScreen />)),
-      { label: 'Tax Summary', heading: true },
+      book('Consolidated Interest & Dividend Income', () => nav.push(<OtherIncomeScreen />)),
+      book('Dividend Register (Per Security)', () => nav.push(<DividendsScreen />)),
+      { label: 'Tax Payments & Summary', heading: true },
+      book('Advance Tax (Quarterly) & Self-Assessment', () => nav.push(<AdvanceTaxScreen />)),
       book('Consolidated Tax Report (All Income)', () => nav.push(<ConsolidatedTaxReportScreen />)),
     ]} />), hotkey: 'F' },
     { label: '' },

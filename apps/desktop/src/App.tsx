@@ -14,6 +14,7 @@ import { StockSummaryReport } from './screens/Inventory.tsx';
 import { CapitalGainsRegisterReport, CorporateActionsScreen, DividendsScreen, ImportInvestmentsScreen, OpenHoldingsReport } from './screens/CapitalGains.tsx';
 import { BankwiseFdReportScreen, ConsolidatedTaxReportScreen, FixedDepositsScreen } from './screens/FixedDeposits.tsx';
 import { SalaryRegisterScreen } from './screens/Salary.tsx';
+import { AdvanceTaxScreen, OtherIncomeScreen } from './screens/TaxPayments.tsx';
 import { VoucherScreen } from './screens/Voucher.tsx';
 import { canCurrent, ensureJobWork, ensureMfg, ensureStockVoucherTypes, fmtDate, GROUP_READ_ONLY } from '@tallybook/core';
 import { saveTextFile } from './files.ts';
@@ -56,6 +57,9 @@ function GoTo() {
     { item: { id: 'sal', label: 'Salary Register (Monthly Breakup)', sub: 'Salary, FD & Tax' }, run: () => go.nav.push(<SalaryRegisterScreen />) },
     { item: { id: 'fd', label: 'Fixed Deposits Register', sub: 'Salary, FD & Tax' }, run: () => go.nav.push(<FixedDepositsScreen />) },
     { item: { id: 'fb', label: 'Bank-wise FD & TDS Report', sub: 'Salary, FD & Tax' }, run: () => go.nav.push(<BankwiseFdReportScreen />) },
+    { item: { id: 'oi', label: 'Consolidated Interest & Dividend Income', sub: 'Salary, FD & Tax' }, run: () => go.nav.push(<OtherIncomeScreen />) },
+    { item: { id: 'dv2', label: 'Dividend Register (Per Security)', sub: 'Salary, FD & Tax' }, run: () => go.nav.push(<DividendsScreen />) },
+    { item: { id: 'at', label: 'Advance Tax (Quarterly) & Self-Assessment', sub: 'Salary, FD & Tax' }, run: () => go.nav.push(<AdvanceTaxScreen />) },
     { item: { id: 'ct', label: 'Consolidated Tax Report (All Income)', sub: 'Salary, FD & Tax' }, run: () => go.nav.push(<ConsolidatedTaxReportScreen />) },
     { item: { id: 'rc', label: 'Bills Receivable', sub: 'Common Reports' }, run: go.receivables },
     { item: { id: 'py', label: 'Bills Payable', sub: 'Common Reports' }, run: go.payables },

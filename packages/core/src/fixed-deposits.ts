@@ -2,6 +2,7 @@ import { CoreError, one, type Db } from './db.ts';
 import type { Books, VoucherRow } from './books.ts';
 import { capitalGainsRegister, dividendReport } from './capital-gains.ts';
 import { salaryTaxSummary, type SalaryTaxSummary } from './salary.ts';
+import { advanceTaxPayments, advanceTaxSchedule, otherIncomeSummary, type AdvanceTaxScheduleRow, type OtherIncomeSummary } from './tax-payments.ts';
 import { DEFAULT_TAX_RULES, type TaxRegime, type TaxRules, type TaxSlab } from './incometax.ts';
 
 export const FIXED_DEPOSITS_SCHEMA: string[] = [
@@ -482,6 +483,10 @@ export interface ConsolidatedTaxReport {
     tds_threshold: number;
   };
   salary: SalaryTaxSummary;
+  other_income: OtherIncomeSummary;
+  advance_tax_paid: number;
+  self_assessment_paid: number;
+  advance_tax_schedule: AdvanceTaxScheduleRow[];
   new_regime: TaxRegimeComputation;
   old_regime: TaxRegimeComputation;
   recommended_regime: TaxRegime;
@@ -494,6 +499,7 @@ export const EQUITY_LTCG_112A_RATE_BP = 1250;   // 12.5% from 23 Jul 2024
 export const EQUITY_LTCG_112A_EXEMPTION = 125000_00; // ₹1,25,000 per FY
 export const OTHER_LTCG_RATE_BP = 1250;         // 12.5% without indexation
 export const SEC_80TTB_LIMIT = 50000_00;        // ₹50,000 (Old Regime, age >= 60)
+export const SEC_80TTA_LIMIT = 10000_00;        // ₹10,000 (Old Regime, age < 60, savings interest only)
 
 function computeRegime(
   fyStart: string,
@@ -501,6 +507,7 @@ function computeRegime(
   age: number,
   grossSlabIncome: number,
   bankPostOfficeInterest: number,
+  savingsInterest: number,
   otherDeductions: number,
   taxStcg111a: number,
   taxLtcg112a: number,
@@ -509,7 +516,9 @@ function computeRegime(
 ): TaxRegimeComputation {
   const rules = pickTaxRules(fyStart, regime);
   const slabs = age >= 80 && rules.super_senior_slabs.length ? rules.super_senior_slabs : age >= 60 && rules.senior_slabs.length ? rules.senior_slabs : rules.slabs;
-  const deduction_80ttb = regime === 'old' && age >= 60 ? Math.min(bankPostOfficeInterest, SEC_80TTB_LIMIT) : 0;
+  const deduction_80ttb = regime === 'old'
+    ? (age >= 60 ? Math.min(bankPostOfficeInterest + savingsInterest, SEC_80TTB_LIMIT) : Math.min(savingsInterest, SEC_80TTA_LIMIT))
+    : 0;
   const allowedOtherDed = regime === 'old' ? Math.max(0, otherDeductions) : 0;
   const net_slab_income = Math.max(0, grossSlabIncome - deduction_80ttb - allowedOtherDed);
   const slab_tax_before_rebate = slabTaxAmount(net_slab_income, slabs);
@@ -565,11 +574,13 @@ export async function consolidatedTaxReport(
   const otherSlabIncome = Math.max(0, Math.round(opts.otherSlabIncome ?? 0));
   const otherDeductions = Math.max(0, Math.round(opts.otherDeductions ?? 0));
 
-  const [fd, cg, div, salary] = await Promise.all([
+  const [fd, cg, div, salary, otherInc, advPayments] = await Promise.all([
     bankwiseFdReport(db, from, to, { isSenior }),
     capitalGainsRegister(db, from, to),
     dividendReport(db, from, to),
     salaryTaxSummary(db, from, to),
+    otherIncomeSummary(db, from, to),
+    advanceTaxPayments(db, from, to),
   ]);
 
   // Bucket realized capital gains by Indian tax head
@@ -635,33 +646,45 @@ export async function consolidatedTaxReport(
   const tax_ltcg_112a = Math.round((equity_ltcg_112a_taxable * EQUITY_LTCG_112A_RATE_BP) / 10000);
   const tax_ltcg_other = Math.round((otherLtcg * OTHER_LTCG_RATE_BP) / 10000);
 
-  const bankPostOfficeInterest = fd.banks
-    .filter((b) => b.issuer_kind === 'Bank' || b.issuer_kind === 'Post Office')
-    .reduce((s, b) => s + b.total_fy_accrued, 0);
+  const bankPostOfficeInterest =
+    fd.banks.filter((b) => b.issuer_kind === 'Bank' || b.issuer_kind === 'Post Office').reduce((s, b) => s + b.total_fy_accrued, 0) +
+    otherInc.consolidated_fd_interest;
+  const combinedDivGross = div.total_gross + otherInc.consolidated_dividend;
+  const combinedDivTds = div.total_tds + otherInc.dividend_tds;
+  const advance_tax_paid = advPayments.filter((p) => p.quarter !== 'Self-Assessment').reduce((s, p) => s + p.amount, 0);
+  const self_assessment_paid = advPayments.filter((p) => p.quarter === 'Self-Assessment').reduce((s, p) => s + p.amount, 0);
 
-  const baseOtherSlab = otherSlabIncome + fd.grand_fy_accrued + div.total_gross + debtStcg + otherStcg;
+  const epfTaxableInt = salary.epf_rule9d.interest.taxable_interest;
+  const epfTds = salary.epf_rule9d.interest.tds_amount;
+  const baseOtherSlab = otherSlabIncome + fd.grand_fy_accrued + otherInc.total_interest + epfTaxableInt + combinedDivGross + debtStcg + otherStcg;
   const newGrossSlab = salary.new_regime.taxable_salary + baseOtherSlab;
   const oldGrossSlab = salary.old_regime.taxable_salary + baseOtherSlab;
-  const totalTdsCredit = fd.grand_tds_deducted + div.total_tds + salary.totals.income_tax_tds;
+  const totalTdsCredit = fd.grand_tds_deducted + otherInc.interest_tds + epfTds + combinedDivTds + salary.totals.income_tax_tds + advance_tax_paid + self_assessment_paid;
 
-  // Under Old Regime, auto-include PF+other80C (capped ₹1.5L) + Employee NPS 80CCD(1B) (capped ₹50k) + manual otherDeductions
+  // Under Old Regime, auto-include PF+other80C (capped ₹1.5L) + Employee NPS 80CCD(1B) (payroll + own, capped ₹50k) + manual otherDeductions
   const oldAutoVia = salary.old_regime.pf_and_other_80c + salary.old_regime.nps_80ccd1b + otherDeductions;
 
-  const new_regime = computeRegime(from, 'new', age, newGrossSlab, bankPostOfficeInterest, 0, tax_stcg_111a, tax_ltcg_112a, tax_ltcg_other, totalTdsCredit);
-  const old_regime = computeRegime(from, 'old', age, oldGrossSlab, bankPostOfficeInterest, oldAutoVia, tax_stcg_111a, tax_ltcg_112a, tax_ltcg_other, totalTdsCredit);
+  const new_regime = computeRegime(from, 'new', age, newGrossSlab, bankPostOfficeInterest, otherInc.savings_interest, 0, tax_stcg_111a, tax_ltcg_112a, tax_ltcg_other, totalTdsCredit);
+  const old_regime = computeRegime(from, 'old', age, oldGrossSlab, bankPostOfficeInterest, otherInc.savings_interest, oldAutoVia, tax_stcg_111a, tax_ltcg_112a, tax_ltcg_other, totalTdsCredit);
   const recommended_regime: TaxRegime = new_regime.total_tax_liability <= old_regime.total_tax_liability ? 'new' : 'old';
+  const rec = recommended_regime === 'new' ? new_regime : old_regime;
+  const tdsOnly = fd.grand_tds_deducted + otherInc.interest_tds + epfTds + combinedDivTds + salary.totals.income_tax_tds;
+  const advance_tax_schedule = advanceTaxSchedule(from, rec.total_tax_liability - tdsOnly, advPayments);
   const tax_saved = Math.abs(new_regime.total_tax_liability - old_regime.total_tax_liability);
 
   const isNewTds = from >= '2025-04-01';
   const law_notes = [
     `Salary: Standard Deduction ₹75,000 (New Regime) / ₹50,000 (Old Regime). Employer NPS u/s 80CCD(2) is exempt up to 14% of Basic in New Regime (10% private / 14% govt in Old) when paid over & above cash salary.`,
-    `Old Regime Salary Exemptions: HRA u/s 10(13A), Pluxee/Sodexo Meal Card (up to ₹2,200/month under Rule 3(7)(iii)), Profession Tax (u/s 16(iii), max ₹2,500/yr), EPF + 80C (max ₹1,50,000), Employee NPS u/s 80CCD(1B) (max ₹50,000).`,
+    `Pluxee/Sodexo Meal Card: ${from >= '2026-04-01' ? 'Rule 15(5)(a), Income-tax Rules, 2026 — up to ₹200/meal (₹8,800/mo, ₹1,05,600/yr) exempt in BOTH New & Old Regimes' : 'Rule 3(7)(iii), Income-tax Rules, 1962 — up to ₹50/meal (₹2,200/mo, ₹26,400/yr) exempt in Old Regime only'}. Non-transferable meal cards only; cash allowances are taxable.`,
+    `Old Regime Salary Exemptions: HRA u/s 10(13A), Profession Tax (u/s 16(iii), max ₹2,500/yr), EPF + 80C (max ₹1,50,000), Employee NPS u/s 80CCD(1B) (payroll + own voluntary Tier-I, max ₹50,000 — recorded even under New Regime).`,
+    `EPF Interest (Sec. 10(11)/10(12), Rule 9D): Interest on employee EPF+VPF contribution above ₹2,50,000/FY (₹5,00,000/FY where no employer contributes, e.g. GPF) goes into a separate Taxable Contribution Account and is taxed annually at slab rate under Income from Other Sources (BOTH regimes; not eligible for 80TTA/80TTB). TDS @ 10% (PAN) / 20% (no PAN) if taxable interest exceeds ₹5,000/FY. Note: employer EPF+NPS+superannuation > ₹7.5L/FY is separately taxed as a perquisite.`,
     `FD Interest: Taxed annually on accrual basis under Income from Other Sources at slab rate (even for cumulative FDs).`,
     `FD TDS (${from >= '2026-04-01' ? 'Sec. 393 IT Act 2025 / 194A' : 'Sec. 194A'}): Bank/Post Office threshold ${isNewTds ? '₹50,000 (non-senior) / ₹1,00,000 (senior)' : '₹40,000 (non-senior) / ₹50,000 (senior)'} per bank/FY; Corporate/NBFC ${isNewTds ? '₹10,000' : '₹5,000'}. Rate 10% (with PAN) / 20% (no PAN) on full interest once crossed.`,
-    `Sec. 80TTB (Old Regime only, age ≥ 60): Up to ₹50,000 deduction on bank/post-office deposit interest. Not available under New Regime.`,
+    `Sec. 80TTA / 80TTB (Old Regime only): Non-seniors get up to ₹10,000 deduction on savings bank interest (80TTA); seniors (age ≥ 60) get up to ₹50,000 on bank/post-office deposit + savings interest (80TTB). Not available under New Regime.`,
     `Equity Shares & Equity MF: STCG (≤12 mo, Sec. 111A) @ 20%; LTCG (>12 mo, Sec. 112A) @ 12.5% above ₹1,25,000 annual exemption.`,
     `Debt MF (Sec. 50AA): Units acquired on/after 1-Apr-2023 are always STCG taxed at slab rate. Earlier acquisitions >36 mo taxed as LTCG @ 12.5%.`,
     `Dividends (Sec. 194/194K): Taxed at slab rate; TDS @ 10% above ${isNewTds ? '₹10,000' : '₹5,000'}/FY.`,
+    `Advance Tax (Sec. 208/211): Payable if net tax after TDS ≥ ₹10,000 — cumulative 15% (15 Jun), 45% (15 Sep), 75% (15 Dec), 100% (15 Mar).`,
     `Health & Education Cess: 4% on tax + surcharge. Rebate u/s 87A applies to normal slab income only (not special-rate STCG 111A / LTCG 112A).`,
     `Capital Loss Set-off: STCL offsets STCG & LTCG; LTCL offsets LTCG only. Unused losses carry forward up to 8 Assessment Years.`,
   ];
@@ -689,12 +712,16 @@ export async function consolidatedTaxReport(
       ltcg_exemption_limit: EQUITY_LTCG_112A_EXEMPTION,
     },
     dividends: {
-      gross: div.total_gross,
-      tds: div.total_tds,
-      net: div.total_net,
+      gross: combinedDivGross,
+      tds: combinedDivTds,
+      net: combinedDivGross - combinedDivTds,
       tds_threshold: isNewTds ? 10000_00 : 5000_00,
     },
     salary,
+    other_income: otherInc,
+    advance_tax_paid,
+    self_assessment_paid,
+    advance_tax_schedule,
     new_regime,
     old_regime,
     recommended_regime,
